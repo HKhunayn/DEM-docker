@@ -60,10 +60,9 @@ services:
       # background refresh of the data library's tile counts (s, 0 = off)
       GIS_CONVERSION_WATCH_S: ${GIS_CONVERSION_WATCH_S:-15}
     volumes:
-      # nginx serves the tiles from here (/data) and FastAPI reads/writes the
-      # same volume as /app/data. Never rename the volume or its mount paths.
+      # ONE mount: nginx serves the tiles from /app/data and FastAPI
+      # reads/writes the same path. Never rename the volume or its mount path.
       - gis-data:/app/data
-      - gis-data:/data:ro
     ports:
       - "${GIS_ENGINE_PORT:-${GIS_PLATFORM_PORT:-5000}}:80"
     # 8787 = the engine's FastAPI (build jobs, conversion status), reachable

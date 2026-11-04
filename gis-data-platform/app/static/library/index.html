@@ -89,6 +89,21 @@
                  border: 1px solid #c4b5fd; border-radius: 8px; cursor: pointer; }
     .secondary:disabled { opacity: .55; cursor: default; }
     .hint { font-size: 12px; color: #6b7280; }
+    .danger { padding: 7px 12px; font: inherit; font-weight: 600; color: #b91c1c; background: #fff;
+              border: 1px solid #fca5a5; border-radius: 8px; cursor: pointer; margin-left: auto; }
+    .danger:hover { background: #fef2f2; }
+    .danger:disabled { opacity: .55; cursor: default; }
+    .linkbtn.red { color: #b91c1c; border-color: #fca5a5; }
+    .linkbtn.red:hover { background: #fef2f2; }
+    #modal .primary.red { background: #dc2626; } #modal .primary.red:hover { background: #b91c1c; }
+    .card.deleting { opacity: .55; pointer-events: none; }
+    #trash { margin: 0 0 12px; padding: 8px 12px; border-radius: 8px; background: #fff7ed; color: #9a3412; display: none; }
+    #trash.on { display: flex; gap: 8px; align-items: center; }
+    .secbar { display: flex; gap: 10px; align-items: center; justify-content: space-between; }
+    .secbar h2.sec { margin-bottom: 8px; }
+    td.err { color: #991b1b; max-width: 360px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+    .s-done { color: #166534; font-weight: 600; } .s-error, .s-interrupted { color: #991b1b; font-weight: 600; }
+    .s-running, .s-queued { color: #1d4ed8; font-weight: 600; } .s-cancelled { color: #92400e; font-weight: 600; }
     table { width: 100%; border-collapse: collapse; background: #fff; border: 1px solid #d5d9de; border-radius: 10px; overflow: hidden; }
     th, td { text-align: left; padding: 7px 10px; border-bottom: 1px solid #eef0f3; font-size: 12px; }
     th { background: #f8fafc; color: #6b7280; font-weight: 600; }
@@ -126,10 +141,14 @@
       <button id="refresh" class="linkbtn" type="button" title="count the tiles on disk again (in the background)">re-count tiles</button>
     </div>
     <div id="banner" role="status" aria-live="polite"></div>
+    <div id="trash" role="status" aria-live="polite"></div>
     <h2 class="sec">Elevation areas</h2>
     <div id="areas"><div class="empty"><span class="spinner"></span> loading the library…</div></div>
     <h2 class="sec">Imagery sets</h2>
     <div id="imagery"><div class="empty">loading…</div></div>
+    <div class="secbar"><h2 class="sec">Download jobs (history)</h2>
+      <button id="clearjobs" class="linkbtn red" type="button" title="delete every finished job from the history (running jobs are kept)">Clear finished</button></div>
+    <div id="jobs"><div class="empty">loading…</div></div>
     <footer>
       Public tile serving is the engine only (<span id="pub">…</span>). This page is local-only
       (data-platform on 127.0.0.1 by default; <code>GIS_DATA_BIND=0.0.0.0</code> opens it to the LAN).
@@ -220,8 +239,9 @@
 
     // ---- confirmation dialog ----
     let modalResolve = null;
-    function confirmBox(title, text, yes) {
+    function confirmBox(title, text, yes, danger = false) {
       $("modaltitle").textContent = title; $("modaltext").textContent = text; $("modalyes").textContent = yes;
+      $("modalyes").classList.toggle("red", Boolean(danger));
       $("modal").classList.add("on"); $("modalyes").focus();
       return new Promise((resolve) => { modalResolve = resolve; });
     }
@@ -246,6 +266,7 @@
     function schedule(ms) { clearTimeout(timer); timer = setTimeout(load, ms); }
     function wantsFast() {
       return data && (data.busy || data.measuring || data.download || Date.now() < fastUntil
+        || (data.trash && data.trash.busy) || (data.jobs || []).some((j) => j.state === "running" || j.state === "queued")
         || (data.imagery || []).some((s) => s.downloading || (s.measured && s.measured.measuring))
         || (data.areas || []).some((a) => a.conversion && ((a.conversion.arcgis.measured || {}).measuring || (a.conversion.webp.measured || {}).measuring)));
     }
@@ -360,6 +381,113 @@
       finally { actionBusy = ""; load(); }
     }
 
+    // ---- delete / forget ----
+    let deleting = "";
+    function busyBanner(text) {
+      const b = $("banner"); b.className = "info"; b.replaceChildren(h("span", { className: "spinner" }), " ", text);
+    }
+    async function doDelete(area) {
+      const c = area.conversion || {}, s = area.sources || {};
+      const arc = c.arcgis || {}, web = c.webp || {};
+      const lines = [
+        `• the saved area “${area.name}” (catalog entry + its job history)`,
+        `• ArcGIS tiles: ${arc.bytes != null ? bytes(arc.bytes) : "?"}${arc.files != null ? ` (${num(arc.files)} files)` : ""}`,
+        web.published ? `• the published MapLibre/Cesium WebP set: ${bytes(web.bytes)} — MapLibre/Cesium show no terrain until the engine publishes another saved area (it does that by itself)` : null,
+        `• source DEMs: up to ${num(s.present)} file(s), ${bytes(s.bytes)} — files another saved area also uses are kept`,
+      ].filter(Boolean);
+      const ok = await confirmBox(`Delete ${area.name}?`,
+        `This permanently deletes:\n${lines.join("\n")}\n\nThe files disappear at once; the disk space is freed in the background. This cannot be undone.`,
+        "Delete", true);
+      if (!ok) return;
+      deleting = area.name; actionBusy = area.name; render();
+      busyBanner(`deleting ${area.name}…`);
+      try {
+        const r = await api("DELETE", `/api/library/${encodeURIComponent(area.name)}`);
+        setBanner("ok", r.message || `${area.name} deleted`);
+        fastUntil = Date.now() + 20000;
+      } catch (e) { setBanner("err", `${area.name}: not deleted — ${e.message || e}`); }
+      finally { deleting = ""; actionBusy = ""; load(); }
+    }
+    async function doForget(area, ignore) {
+      const s = area.sources || {};
+      if (ignore) {
+        const ok = await confirmBox(`Forget the missing files of ${area.name}?`,
+          `${s.downloadable} DEM file(s) of this area are not on disk (usually sea or void cells that never download). ` +
+          `Forgetting them stops “Download missing” offering them again. Nothing on disk changes; you can restore them later.`, "Forget");
+        if (!ok) return;
+      }
+      actionBusy = area.name; render();
+      busyBanner(ignore ? `forgetting the missing files of ${area.name}…` : `restoring the missing files of ${area.name}…`);
+      try {
+        const r = await api("POST", `/api/library/${encodeURIComponent(area.name)}/missing`, { ignore });
+        setBanner("ok", r.message || "done");
+      } catch (e) { setBanner("err", `${area.name}: ${e.message || e}`); }
+      finally { actionBusy = ""; load(); }
+    }
+    async function doDeleteImagery(s) {
+      const ok = await confirmBox(`Delete imagery set ${s.name}?`,
+        `Deletes ${s.tiles != null ? num(s.tiles) : "all"} tile(s) (${bytes(s.bytes)}) of ${s.label || s.provider || "this set"}. Viewers stop showing it. This cannot be undone.`,
+        "Delete", true);
+      if (!ok) return;
+      actionBusy = s.name; render(); busyBanner(`deleting imagery set ${s.name}…`);
+      try { await api("DELETE", `/api/imagery/${encodeURIComponent(s.name)}`); setBanner("ok", `imagery set ${s.name} deleted`); }
+      catch (e) { setBanner("err", `${s.name}: not deleted — ${e.message || e}`); }
+      finally { actionBusy = ""; load(); }
+    }
+    async function jobAction(j, action) {
+      if (action === "cancel") {
+        const ok = await confirmBox(`Cancel ${j.name}?`, `Stops the ${j.kind === "imagery" ? "imagery" : "DEM"} download of ${j.name}. Files already downloaded are kept.`, "Cancel job", true);
+        if (!ok) return;
+      }
+      actionBusy = j.id; render(); busyBanner(action === "cancel" ? `cancelling ${j.name}…` : `deleting job ${j.name}…`);
+      try {
+        if (action === "cancel") { await api("POST", `/api/jobs/${j.id}/cancel`); setBanner("ok", `${j.name}: cancelled`); }
+        else { await api("DELETE", `/api/jobs/${j.id}`); setBanner("ok", `job ${j.name} removed from the history`); }
+      } catch (e) { setBanner("err", `${j.name}: ${e.message || e}`); }
+      finally { actionBusy = ""; load(); }
+    }
+    $("clearjobs").addEventListener("click", async () => {
+      const done = (data && data.jobs || []).filter((j) => j.state !== "running" && j.state !== "queued").length;
+      if (!done) { setBanner("info", "no finished jobs to clear"); return; }
+      const ok = await confirmBox("Clear the job history?", `Deletes ${done} finished job(s) and their logs. Running or queued jobs are kept.`, "Clear", true);
+      if (!ok) return;
+      const b = $("clearjobs"); b.disabled = true; busyBanner("clearing the job history…");
+      try { const r = await api("DELETE", "/api/jobs"); setBanner("ok", `${r.deleted} job(s) removed from the history`); }
+      catch (e) { setBanner("err", `could not clear the history — ${e.message || e}`); }
+      finally { b.disabled = false; load(); }
+    });
+    function renderTrash() {
+      const t = data.trash || {}, box = $("trash");
+      if (!t.busy) { box.className = ""; box.replaceChildren(); return; }
+      box.className = "on";
+      const done = t.removedFiles ? ` — ${num(t.removedFiles)} files / ${bytes(t.removedBytes)} freed so far` : "";
+      box.replaceChildren(h("span", { className: "spinner" }),
+        `Freeing disk space from deleted data (${t.pending.length} item(s) left)${done}…`);
+    }
+    function renderJobs() {
+      const list = data.jobs || [];
+      $("clearjobs").disabled = !list.some((j) => j.state !== "running" && j.state !== "queued");
+      if (!list.length) { $("jobs").replaceChildren(h("div", { className: "empty", text: "No jobs in the history." })); return; }
+      $("jobs").replaceChildren(h("table", {},
+        h("tr", {}, ...["Name", "Type", "State", "Started", "Took", "Message", ""].map((t) => h("th", { text: t }))),
+        ...list.map((j) => {
+          const active = j.state === "running" || j.state === "queued";
+          const btn = active
+            ? h("button", { className: "linkbtn red", type: "button", text: actionBusy === j.id ? "cancelling…" : "Cancel",
+                disabled: Boolean(actionBusy), onclick: () => jobAction(j, "cancel") })
+            : h("button", { className: "linkbtn red", type: "button", text: actionBusy === j.id ? "deleting…" : "Delete",
+                disabled: Boolean(actionBusy), title: "remove this job and its log from the history", onclick: () => jobAction(j, "delete") });
+          const type = j.kind === "imagery" ? "imagery download" : j.mode === "download" ? "DEM download" : `elevation ${j.mode || "build"}`;
+          return h("tr", {},
+            h("td", { text: j.name || "" }), h("td", { text: type }),
+            h("td", {}, active ? h("span", { className: "spinner" }) : null, h("span", { className: `s-${j.state}`, text: ` ${j.state}${active && j.step ? ` (${j.step})` : ""}` })),
+            h("td", { text: (j.started || "").replace("T", " ").replace(/\.\d+.*$/, "").replace("Z", "") }),
+            h("td", { text: secs(j.elapsed) }),
+            h("td", { className: "err", title: j.error || j.warning || "", text: j.error || j.warning || "" }),
+            h("td", {}, btn));
+        })));
+    }
+
     function areaCard(a) {
       const c = a.conversion, s = a.sources || {};
       const live = c && c.job;
@@ -372,7 +500,13 @@
                     text: s.downloadable ? "incomplete" : "downloaded" }),
         h("span", { text: srcText }),
         s.downloadable ? h("button", { className: "linkbtn", type: "button", text: "Download missing",
-          disabled: Boolean(actionBusy || data.download), onclick: () => doDownload(a) }) : null);
+          disabled: Boolean(actionBusy || data.download), onclick: () => doDownload(a) }) : null,
+        s.downloadable ? h("button", { className: "linkbtn red", type: "button", text: "Forget missing",
+          title: "stop offering these files for download (e.g. sea cells that never download)",
+          disabled: Boolean(actionBusy), onclick: () => doForget(a, true) }) : null,
+        s.ignored ? h("span", { className: "hint", text: `${s.ignored} missing file(s) forgotten` }) : null,
+        s.ignored ? h("button", { className: "linkbtn", type: "button", text: "Restore",
+          title: "offer the forgotten files for download again", disabled: Boolean(actionBusy), onclick: () => doForget(a, false) }) : null);
       const head = h("div", { className: "head" }, h("span", { className: "name", text: a.name }),
         h("span", { className: "meta", text: `bbox ${(a.bbox || []).map((v) => Number(v).toFixed(4)).join(", ")} · z${a.minzoom}–${a.maxzoom} · ${a.provider || "copernicus"}` }),
         c && c.webp && c.webp.published ? h("span", { className: "tag pub", text: "published for MapLibre/Cesium" })
@@ -404,7 +538,12 @@
           onclick: () => doConvert(a, true) }));
       }
       if (c && !a.conversionLive && !engineUp) actions.append(h("span", { className: "hint", text: " (last known status)" }));
-      return h("div", { className: `card ${live ? "active" : ""}` }, head, srcRow, h("div", { className: "outs" }, arc, web),
+      const downloadingHere = data.download && data.download.name === a.name;
+      actions.append(h("button", { className: "danger", type: "button", text: deleting === a.name ? "deleting…" : "Delete…",
+        disabled: Boolean(actionBusy || live || downloadingHere),
+        title: live ? "the engine is converting this area — wait or cancel first" : downloadingHere ? "downloading — cancel first"
+          : "delete this area: its tiles, its source DEMs (shared ones kept) and its history", onclick: () => doDelete(a) }));
+      return h("div", { className: `card ${live ? "active" : ""} ${deleting === a.name ? "deleting" : ""}` }, head, srcRow, h("div", { className: "outs" }, arc, web),
         live ? jobBox(c.job) : null, actions);
     }
 
@@ -419,13 +558,18 @@
         $("imagery").replaceChildren(h("div", { className: "empty" }, "No imagery sets — ", h("a", { href: "/fetch/", text: "fetch one" }), " (Imagery tab). Imagery is served as delivered (no conversion)."));
       } else {
         $("imagery").replaceChildren(h("table", {},
-          h("tr", {}, ...["Set", "Provider", "Zooms", "Tiles", "Size", "State", "XYZ URL"].map((t) => h("th", { text: t }))),
+          h("tr", {}, ...["Set", "Provider", "Zooms", "Tiles", "Size", "State", "XYZ URL", ""].map((t) => h("th", { text: t }))),
           ...sets.map((s) => h("tr", {},
             h("td", { text: s.name }), h("td", { text: s.label || s.provider || "" }), h("td", { text: `z${s.minzoom}–${s.maxzoom}` }),
             h("td", { text: s.tiles == null ? (s.measured && s.measured.measuring ? "measuring…" : "?") : `${num(s.tiles)}${s.expectedTiles ? ` / ${num(s.expectedTiles)}` : ""}` }),
             h("td", { text: bytes(s.bytes) }), h("td", { text: `${s.downloading ? "downloading" : s.state || ""} ${measured(s.measured)}` }),
-            h("td", {}, urlRow(s.url))))));
+            h("td", {}, urlRow(s.url)),
+            h("td", {}, h("button", { className: "linkbtn red", type: "button", text: actionBusy === s.name ? "deleting…" : "Delete",
+              disabled: Boolean(actionBusy || s.downloading), title: s.downloading ? "downloading — cancel it first" : "delete this imagery set",
+              onclick: () => doDeleteImagery(s) }))))));
       }
+      renderJobs();
+      renderTrash();
     }
     $("refresh").addEventListener("click", async () => {
       const b = $("refresh"); b.disabled = true; b.textContent = "re-counting…";

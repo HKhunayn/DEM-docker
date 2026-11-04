@@ -513,6 +513,11 @@ def test_engine_public_nginx_exposes_only_serving():
     for exact in ("/api/catalog", "/api/areas", "/api/services", "/api/imagery", "/api/tiles/status",
                   "/tiles/terrain.json", "/health"):
         assert f"location = {exact} {{ proxy_pass" in conf, exact
+    # imagery as ArcGIS MapServer + the REST directory are public read-only too
+    assert re.search(r'location ~ "\^/arcgis/rest/services/\[[^"]*/MapServer/\?\$" \{ proxy_pass', conf)
+    assert "location = /arcgis/rest/info { proxy_pass" in conf
+    tiles_conf = (APP / "nginx" / "gis-tiles.conf").read_text(encoding="utf-8")
+    assert "/MapServer/tile/" in tiles_conf and "/imagery/$1/$2/$4/$3.jpg" in tiles_conf
     for internal in ("/api/jobs", "/api/conversion", "/api/build", "/api/tiles/rebuild-missing"):
         assert f"location = {internal}" not in conf and f"location {internal}" not in conf
     # the repo around the package (absent when only gis-data-platform/ is mounted)

@@ -995,6 +995,42 @@ def list_jobs() -> list[dict[str, Any]]:
         return [_snapshot(_JOBS[job_id], include_log=False) for job_id in reversed(_ORDER)]
 
 
+def delete_job(job_id: str) -> None:
+    """Remove a finished job from the history (record + log on disk).
+
+    Raises KeyError for an unknown id and JobRunningError while it runs."""
+    global _CURRENT_ID
+    with _LOCK:
+        job = _JOBS.get(job_id)
+        if job is None:
+            raise KeyError(job_id)
+        if job.get("state") in ACTIVE_STATES:
+            raise JobRunningError(f"job {job_id} is still {job['state']} - cancel it first")
+        _JOBS.pop(job_id, None)
+        if job_id in _ORDER:
+            _ORDER.remove(job_id)
+        if _CURRENT_ID == job_id:
+            _CURRENT_ID = None
+    with _PERSIST_LOCK:
+        _forget(job_id)
+
+
+def clear_finished(name: str | None = None) -> int:
+    """Delete every finished job (of area/set `name` when given); running
+    and queued jobs stay. Returns how many were removed."""
+    with _LOCK:
+        ids = [jid for jid in _ORDER if _JOBS[jid].get("state") not in ACTIVE_STATES
+               and (name is None or _JOBS[jid].get("name") == name)]
+    removed = 0
+    for jid in ids:
+        try:
+            delete_job(jid)
+            removed += 1
+        except (KeyError, JobRunningError):
+            pass
+    return removed
+
+
 def current_job(tail: int | None = DEFAULT_TAIL) -> dict[str, Any] | None:
     with _LOCK:
         if not _ORDER:

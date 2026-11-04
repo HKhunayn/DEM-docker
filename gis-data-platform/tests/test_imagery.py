@@ -276,3 +276,49 @@ def test_imagery_routes_split_between_apps(client, serve_client):
     assert client.get("/tiles/imagery-sets/x/0/0/0").status_code == 404
     assert serve_client.post("/api/imagery/jobs", json=WORLD).status_code in (404, 405)
     assert serve_client.get("/api/imagery/providers").status_code == 404
+
+
+def test_imagery_set_as_arcgis_mapserver(client, serve_client, monkeypatch):
+    """The same tiles as an ArcGIS tiled MapServer: metadata, row/col order, catalog."""
+    _stub_http(monkeypatch)
+    job = wait_done(client, client.post("/api/imagery/jobs", json=WORLD).json()["id"])
+    assert job["state"] == "done", job
+    imagery = sys.modules["app.imagery"]
+    # a distinct tile at z1 x=1 y=0, so a swapped row/col shows up
+    (imagery.set_dir("world_test") / "1" / "1" / "0.jpg").write_bytes(_jpeg((250, 0, 0)))
+
+    tj = serve_client.get("/tiles/imagery-sets/world_test.json").json()
+    assert tj["arcgis"].endswith("/arcgis/rest/services/world_test/MapServer")
+
+    meta = serve_client.get("/arcgis/rest/services/world_test/MapServer?f=json", headers={"Origin": "http://other.example"})
+    assert meta.status_code == 200 and meta.headers["access-control-allow-origin"] == "*"
+    data = meta.json()
+    assert data["singleFusedMapCache"] is True and "TilesOnly" in data["capabilities"]
+    assert data["spatialReference"]["latestWkid"] == 3857
+    info = data["tileInfo"]
+    assert info["rows"] == info["cols"] == 256
+    assert info["origin"] == {"x": -20037508.342787, "y": 20037508.342787}
+    assert [lod["level"] for lod in info["lods"]] == [0, 1]
+    assert abs(info["lods"][1]["resolution"] - 78271.51696400007) < 1e-6
+    ext = data["fullExtent"]
+    assert ext["xmin"] < -2.0e7 and ext["xmax"] > 2.0e7 and ext["ymax"] > 1.99e7   # whole world, clamped
+    assert data["copyrightText"] == tj["attribution"]
+
+    # tile/{level}/{row}/{col}: row = y, col = x
+    red = serve_client.get("/arcgis/rest/services/world_test/MapServer/tile/1/0/1")
+    assert red.status_code == 200 and red.headers["content-type"] == "image/jpeg"
+    assert Image.open(io.BytesIO(red.content)).getpixel((128, 128))[0] > 200
+    other = serve_client.get("/arcgis/rest/services/world_test/MapServer/tile/1/1/0")
+    assert Image.open(io.BytesIO(other.content)).getpixel((128, 128))[0] < 50
+    # over-zoom is served from the ancestor, like the XYZ route
+    deep = serve_client.get("/arcgis/rest/services/world_test/MapServer/tile/12/1300/2048")
+    assert deep.status_code == 200 and Image.open(io.BytesIO(deep.content)).size == (256, 256)
+
+    assert serve_client.get("/arcgis/rest/services/nope/MapServer").status_code == 404
+    assert serve_client.get("/arcgis/rest/services/nope/MapServer/tile/0/0/0").status_code == 404
+
+    services = serve_client.get("/arcgis/rest/services?f=json").json()["services"]
+    assert {"name": "world_test", "type": "MapServer"} in services
+    assert serve_client.get("/arcgis/rest/info?f=json").json()["currentVersion"] >= 10
+    # engine-only: the data-platform does not serve tiles
+    assert client.get("/arcgis/rest/services/world_test/MapServer").status_code == 404

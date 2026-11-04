@@ -6,6 +6,7 @@ fallback (nginx serves the stored tiles; FastAPI over-zooms / crops).
 """
 from __future__ import annotations
 
+import math
 from datetime import date
 from typing import Any
 
@@ -96,6 +97,69 @@ def _tilejson(meta: dict[str, Any], base: str) -> dict[str, Any]:
         "tileCount": meta.get("tiles"),
         "bytes": meta.get("bytes"),
         "updated": meta.get("updated"),
+        # Same tiles as an ArcGIS tiled MapServer (TileLayer / ArcGIS Pro).
+        "arcgis": f"{base}/arcgis/rest/services/{name}/MapServer",
+    }
+
+
+# ---- ArcGIS tiled MapServer view of an imagery set ---------------------------------
+# Not a second copy: /MapServer/tile/{level}/{row}/{col} maps onto the same
+# imagery/<set>/{z}/{x}/{y} files (nginx try_files; FastAPI over-zooms).
+_WEB_MERCATOR = {"wkid": 102100, "latestWkid": 3857}
+_ORIGIN = 20037508.342787
+_RES0 = 156543.03392800014   # m/px at level 0 (256 px tiles)
+_SCALE0 = 591657527.591555    # ArcGIS Online / Google scale at level 0, 96 dpi
+_R = 6378137.0
+
+
+def _mercator(lon: float, lat: float) -> tuple[float, float]:
+    lat = max(-imagery.MERCATOR_MAX_LAT, min(imagery.MERCATOR_MAX_LAT, lat))
+    x = math.radians(lon) * _R
+    y = math.log(math.tan(math.pi / 4 + math.radians(lat) / 2)) * _R
+    return x, y
+
+
+def mapserver_json(meta: dict[str, Any]) -> dict[str, Any]:
+    name = meta["name"]
+    minlon, minlat, maxlon, maxlat = (float(v) for v in meta["bbox"])
+    xmin, ymin = _mercator(minlon, minlat)
+    xmax, ymax = _mercator(maxlon, maxlat)
+    extent = {"xmin": xmin, "ymin": ymin, "xmax": xmax, "ymax": ymax, "spatialReference": _WEB_MERCATOR}
+    minzoom, maxzoom = int(meta.get("minzoom", 0)), int(meta["maxzoom"])
+    description = meta.get("label") or f"Local imagery set {name}"
+    return {
+        "currentVersion": 11.5,
+        "serviceDescription": description,
+        "mapName": name,
+        "description": description,
+        "copyrightText": meta.get("attribution", ""),
+        "license": meta.get("license", ""),
+        "capabilities": "Map,TilesOnly",
+        "supportsDynamicLayers": False,
+        "layers": [],
+        "tables": [],
+        "spatialReference": _WEB_MERCATOR,
+        "singleFusedMapCache": True,
+        "tileInfo": {
+            "rows": 256, "cols": 256, "dpi": 96,
+            # full tiles are JPEG, partially covered ones WebP/PNG with alpha
+            "format": "MIXED", "compressionQuality": 90,
+            "origin": {"x": -_ORIGIN, "y": _ORIGIN},
+            "spatialReference": _WEB_MERCATOR,
+            "lods": [{"level": z, "resolution": _RES0 / 2 ** z, "scale": _SCALE0 / 2 ** z}
+                     for z in range(0, maxzoom + 1)],
+        },
+        "initialExtent": extent,
+        "fullExtent": extent,
+        "minScale": 0,
+        "maxScale": 0,
+        "minLOD": minzoom,
+        "maxLOD": maxzoom,
+        "units": "esriMeters",
+        "supportedImageFormatTypes": "PNG32,PNG24,PNG,JPG,WEBP",
+        "exportTilesAllowed": False,
+        "maxExportTilesCount": 0,
+        "resampling": True,
     }
 
 
@@ -164,3 +228,24 @@ def imagery_tile(name: str, z: int, x: int, y: int) -> Response:
     response = Response(content=payload, media_type=mime)
     response.headers["Cache-Control"] = "no-cache"
     return response
+
+
+@serve_router.get("/arcgis/rest/services/{name}/MapServer")
+def imagery_mapserver(name: str) -> JSONResponse:
+    meta = imagery.get_set(name)
+    if not meta:
+        raise HTTPException(status_code=404, detail="MapServer not found", headers={"Cache-Control": "no-store"})
+    try:
+        data = mapserver_json(meta)
+    except (KeyError, TypeError, ValueError):
+        raise HTTPException(status_code=503, detail="imagery metadata incomplete, retry",
+                            headers={"Retry-After": "2", "Cache-Control": "no-store"})
+    response = JSONResponse(data)
+    response.headers["Cache-Control"] = "no-store"
+    return response
+
+
+@serve_router.get("/arcgis/rest/services/{name}/MapServer/tile/{level}/{row}/{col}")
+def imagery_mapserver_tile(name: str, level: int, row: int, col: int) -> Response:
+    # ArcGIS order is level/row/col = z/y/x (nginx serves stored tiles first).
+    return imagery_tile(name, level, col, row)

@@ -84,6 +84,8 @@ async def _engine_lifespan(_app: FastAPI) -> AsyncIterator[None]:
     # warm in the background so requests never count files themselves
     from . import conversion
     conversion.start_watch()     # GIS_CONVERSION_WATCH_S=0 disables it
+    from . import cleanup
+    cleanup.purge_async()        # finish deletes a restart cut short
     yield
     conversion.stop_watch()
     autobuild.stop()
@@ -92,6 +94,8 @@ async def _engine_lifespan(_app: FastAPI) -> AsyncIterator[None]:
 
 @asynccontextmanager
 async def _platform_lifespan(_app: FastAPI) -> AsyncIterator[None]:
+    from . import cleanup
+    cleanup.purge_async()        # finish deletes a restart cut short
     yield
     _shutdown_jobs()
 
@@ -263,6 +267,28 @@ def services(request: Request) -> dict[str, Any]:
             name = meta.parent.name
             result.append({"name": name, "url": f"/arcgis/rest/services/{name}/ImageServer"})
     return {"services": result}
+
+
+# ArcGIS REST service directory: elevation ImageServers + imagery MapServers,
+# so ArcGIS Pro ("Add ArcGIS Server") / any ArcGIS client can browse them.
+@serve.get("/arcgis/rest/info")
+def arcgis_rest_info() -> dict[str, Any]:
+    return {"currentVersion": 11.5, "fullVersion": "11.5.0", "authInfo": {"isTokenBasedSecurity": False}}
+
+
+@serve.get("/arcgis/rest/services")
+def arcgis_rest_services() -> JSONResponse:
+    found: list[dict[str, str]] = []
+    service_root = TILE_DIR / "arcgis" / "rest" / "services"
+    if service_root.is_dir():
+        found += [{"name": meta.parent.name, "type": "ImageServer"}
+                  for meta in sorted(service_root.glob("*/ImageServer.json"))]
+    found += [{"name": meta["name"], "type": "MapServer"}
+              for meta in sorted(imagery_api.imagery.list_sets(), key=lambda m: str(m.get("name")))
+              if meta.get("name")]
+    response = JSONResponse({"currentVersion": 11.5, "folders": [], "services": found})
+    response.headers["Cache-Control"] = "no-store"
+    return response
 
 
 # Tiles change whenever a new build runs ("last build wins"): never

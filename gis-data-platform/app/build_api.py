@@ -154,6 +154,37 @@ def conversion_convert(name: str, body: ConvertInput | None = None) -> dict[str,
         raise HTTPException(status_code=409, detail=str(exc))
 
 
+@router.delete("/api/conversion/{name}")
+def conversion_delete(name: str) -> dict[str, Any]:
+    """Delete a saved elevation area and the tiles the engine made for it:
+    the catalog entry, its ArcGIS service and - when this area owns it - the
+    published WebP set (moved to the trash at once, removed in the
+    background). 409 while a build of this area runs (or any full build
+    when the area owns the published set). INTERNAL (data-platform only)."""
+    from . import cleanup
+    area = catalog.find_area_by_name(name, "elevation")
+    if not area:
+        raise HTTPException(status_code=404, detail=f"no saved elevation area '{name}'")
+    owns = cleanup.owns_published(area.get("bbox"))
+    current = jobs.current_job(tail=0)
+    if current and current.get("state") in jobs.ACTIVE_STATES and (
+            current.get("name") == name or (owns and current.get("mode") == "full")):
+        raise HTTPException(status_code=409, detail=(
+            f"the engine is building {current.get('name')} ({current.get('step')}); "
+            f"cancel that build or wait for it to finish, then delete"))
+    catalog.delete_areas(name, kind="elevation")   # first: autobuild must not rebuild it
+    autobuild.forget_failure(name)
+    try:
+        removed = cleanup.delete_elevation_outputs(name, area.get("bbox"))
+    except (OSError, ValueError) as exc:
+        raise HTTPException(status_code=500, detail=f"area removed from the catalog, but its tiles "
+                                                    f"could not be removed: {exc}")
+    jobs.clear_finished(name)
+    conversion.measurer().invalidate()
+    cleanup.purge_async()
+    return {"deleted": True, "name": name, "removed": removed}
+
+
 @router.get("/api/runtime")
 def runtime() -> dict[str, Any]:
     """The engine container's limits/usage + what a build started now would

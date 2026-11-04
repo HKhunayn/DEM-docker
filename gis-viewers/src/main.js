@@ -8,9 +8,10 @@ import ArcGISMap from "@arcgis/core/Map.js";
 import SceneView from "@arcgis/core/views/SceneView.js";
 import ElevationLayer from "@arcgis/core/layers/ElevationLayer.js";
 import Ground from "@arcgis/core/Ground.js";
+import TileLayer from "@arcgis/core/layers/TileLayer.js";
 import WebTileLayer from "@arcgis/core/layers/WebTileLayer.js";
 import * as Cesium from "cesium";
-import {PlatformApi, formatError, imageryTemplate, itemBounds, mergeItems, resolveApiUrl, tileUrls} from "./platformApi.js";
+import {PlatformApi, formatError, imageryMapServer, imageryTemplate, itemBounds, mergeItems, resolveApiUrl, tileUrls} from "./platformApi.js";
 import {makePlatformTerrainProvider} from "./cesiumTerrain.js";
 import {ReliefImageryProvider} from "./cesiumRelief.js";
 import {COLOR_RELIEF_OPACITY, HILLSHADE, MAP_BACKGROUND, colorReliefExpression, hillshadeExaggerationExpression} from "./relief.js";
@@ -338,10 +339,16 @@ function applyMapLibreImagery() {
 function applyArcGISImagery() {
   if (!arcgisMap) return;
   if (arcgisImageryLayer) { arcgisMap.layers.remove(arcgisImageryLayer); arcgisImageryLayer.destroy?.(); arcgisImageryLayer = null; }
-  const url = imageryTemplate(selectedImagery, platform, "arcgis");
-  if (!url) return;
+  const title = `Imagery · ${selectedImagery.name}`;
+  // The engine publishes each imagery set as an ArcGIS tiled MapServer (what
+  // other ArcGIS apps connect to by URL); older engines only have XYZ.
+  const service = imageryMapServer(selectedImagery, platform);
+  const url = service ? null : imageryTemplate(selectedImagery, platform, "arcgis");
+  if (!service && !url) return;
   // WebTileLayer has no client over-zoom; the platform over-zooms server-side.
-  arcgisImageryLayer = new WebTileLayer({urlTemplate: url, title: `Imagery · ${selectedImagery.name}`, copyright: selectedImagery.attribution || ""});
+  arcgisImageryLayer = service
+    ? new TileLayer({url: service, title})
+    : new WebTileLayer({urlTemplate: url, title, copyright: selectedImagery.attribution || ""});
   arcgisMap.layers.add(arcgisImageryLayer, 0);
   arcgisImageryLayer.load().catch((error) => setMapMessage(`ArcGIS imagery error: ${formatError(error)}`, "arcgis"));
 }

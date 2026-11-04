@@ -47,6 +47,11 @@ Run only what you need: each app starts on its own and they share the named
 **Point your apps at the engine:**
 
 - ArcGIS elevation: `http://<server-ip>:5000/arcgis/rest/services/<area>/ImageServer`
+- ArcGIS imagery (tiled MapServer, `TileLayer({url})` / ArcGIS Pro):
+  `http://<server-ip>:5000/arcgis/rest/services/<imagery-set>/MapServer` - the
+  same files as the XYZ tiles (`tile/{level}/{row}/{col}` -> `imagery/<set>/z/x/y`), no second copy
+- ArcGIS service directory (ArcGIS Pro "Add ArcGIS Server"): `http://<server-ip>:5000/arcgis/rest/services`
+- Imagery XYZ / TileJSON (MapLibre/Cesium): `http://<server-ip>:5000/api/imagery` (each set lists `tiles` and its `arcgis` URL)
 - Terrarium WebP TileJSON (MapLibre/Cesium/deck.gl): `http://<server-ip>:5000/tiles/terrain.json`
 
 **Manage the data on the server machine** (data-platform home page):
@@ -196,7 +201,7 @@ available in each project's `README.md` and `Run.bat` files.
 ## Tile serving (static, nginx)
 
 Tiles are served by the **engine's nginx straight from the data volume**
-(mounted read-only at `/data`) on :5000 (the viewer on :3100 proxies to it);
+(the same `/app/data` mount FastAPI uses) on :5000 (the viewer on :3100 proxies to it);
 FastAPI only answers metadata, jobs and fallbacks. Through the :5000 nginx
 (oha, 50 concurrent, 3,000 z12 Saudi tiles): ArcGIS Lerc **149,659 req/s, p50
 0.22 ms**, WebP **149,444 req/s** - versus 631 req/s, p50 80 ms when FastAPI

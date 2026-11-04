@@ -5,6 +5,7 @@ import {
   areaItems,
   catalogItems,
   formatError,
+  imageryMapServer,
   imagerySets,
   imageryTemplate,
   itemBounds,
@@ -165,4 +166,12 @@ test("requests time out instead of hanging forever", async () => {
 test("getJson attaches the HTTP status to failures", async () => {
   const {impl} = fakeFetch({"/api/catalog": 503});
   await assert.rejects(new PlatformApi("http://p.test", impl).getJson("/api/catalog", "Catalog request"), (error) => error.status === 503);
+});
+
+test("imageryMapServer resolves the set's ArcGIS MapServer URL", () => {
+  const set = {name: "a", arcgis: "http://h:5000/arcgis/rest/services/a/MapServer"};
+  assert.equal(imageryMapServer(set, "http://h:5000"), set.arcgis);
+  assert.equal(imageryMapServer({arcgis: "/arcgis/rest/services/a/MapServer"}, "http://v:3100/"),
+    "http://v:3100/arcgis/rest/services/a/MapServer");
+  assert.equal(imageryMapServer({name: "old"}, "http://h:5000"), null);
 });

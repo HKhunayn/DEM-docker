@@ -74,6 +74,11 @@ export function imageryTemplate(set, platformUrl, flavor = "xyz") {
   return url.replace("{z}", "{level}").replace("{x}", "{col}").replace("{y}", "{row}");
 }
 
+// ArcGIS tiled MapServer of an imagery set (same tiles; TileLayer({url})).
+export function imageryMapServer(set, platformUrl) {
+  return typeof set?.arcgis === "string" && set.arcgis ? resolveApiUrl(set.arcgis, platformUrl) : null;
+}
+
 export function imagerySets(payload) {
   return Array.isArray(payload?.sets) ? payload.sets.filter((set) => set?.name && Array.isArray(set.tiles)) : [];
 }

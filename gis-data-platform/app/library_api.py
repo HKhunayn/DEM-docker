@@ -28,7 +28,7 @@ from fastapi import APIRouter, HTTPException, Request
 from fastapi.responses import FileResponse, JSONResponse, RedirectResponse
 from pydantic import BaseModel
 
-from . import config, handoff, imagery, jobs
+from . import catalog, cleanup, config, handoff, imagery, jobs
 from .catalog import list_areas
 from .config import DATA_ROOT, DEM_ROOT
 from .tilestats import Measurer, dir_signature, mtime_ns
@@ -141,9 +141,11 @@ def source_status(area: dict[str, Any]) -> dict[str, Any]:
             else:
                 missing.append(fname)
     unavailable = _unavailable_cells(str(area.get("name"))) & set(missing)
-    downloadable = [f for f in missing if f not in unavailable]
+    # files the user chose to forget ("Forget missing"): never offered again
+    ignored = set(area.get("ignoredSources") or []) & (set(missing) - unavailable)
+    downloadable = [f for f in missing if f not in unavailable and f not in ignored]
     return {"provider": provider, "needed": needed, "present": present, "missing": len(missing),
-            "unavailable": len(unavailable), "downloadable": len(downloadable),
+            "unavailable": len(unavailable), "ignored": len(ignored), "downloadable": len(downloadable),
             "missingFiles": downloadable[:20], "bytes": nbytes,
             "state": "complete" if not missing else ("complete-at-source" if not downloadable else
                                                       ("partial" if present else "missing"))}
@@ -257,6 +259,9 @@ def library(request: Request) -> JSONResponse:
     download = None
     if down and down.get("state") in jobs.ACTIVE_STATES:
         download = {k: down.get(k) for k in ("id", "kind", "name", "step", "state", "elapsed", "mode")}
+    history = [{k: j.get(k) for k in ("id", "kind", "name", "mode", "state", "step", "started", "finished",
+                                       "elapsed", "error", "warning", "provider")}
+               for j in jobs.list_jobs()]
     payload = {
         "engine": engine,
         "engineVersion": (conv or {}).get("engineVersion"),
@@ -267,6 +272,8 @@ def library(request: Request) -> JSONResponse:
         "measuring": bool((conv or {}).get("measuring")),
         "autobuild": (conv or {}).get("autobuild"),
         "download": download,
+        "jobs": history,
+        "trash": cleanup.trash_status(),
         "public": public,
         "areas": rows,
         "imagery": imagery_status(public["engine"]),
@@ -322,6 +329,115 @@ def download_missing(name: str) -> dict[str, Any]:
     return {"state": "started", "job": {k: job.get(k) for k in ("id", "name", "step", "state")},
             "message": f"downloading {src['downloadable']} missing DEM file(s) of {name}; "
                        f"the engine builds it afterwards"}
+
+
+class MissingBody(BaseModel):
+    ignore: bool = True
+
+
+@router.post("/api/library/{name}/missing")
+def forget_missing(name: str, body: MissingBody | None = None) -> dict[str, Any]:
+    """ignore=true: forget the source DEMs this area still misses (they stop
+    being offered for download - e.g. sea cells); ignore=false: restore them."""
+    area = _area(name)
+    ignore = body.ignore if body else True
+    if ignore:
+        src = source_status(area)
+        if not src["downloadable"]:
+            raise HTTPException(status_code=409, detail="nothing is missing for this area")
+        provider = area.get("provider") or "copernicus"
+        minlon, minlat, maxlon, maxlat = (float(v) for v in area["bbox"])
+        missing = sorted(dem_filename(provider, lat, lon)
+                         for lat in range(int(math.floor(minlat)), int(math.floor(maxlat)) + 1)
+                         for lon in range(int(math.floor(minlon)), int(math.floor(maxlon)) + 1)
+                         if not (DEM_ROOT / dem_filename(provider, lat, lon)).is_file())
+        catalog.update_area(area["id"], ignoredSources=missing)
+        return {"ignored": len(missing), "message": f"{name}: {src['downloadable']} missing DEM file(s) forgotten - "
+                                                    f"they are no longer offered for download"}
+    catalog.update_area(area["id"], ignoredSources=[])
+    return {"ignored": 0, "message": f"{name}: missing DEM files restored"}
+
+
+def _dem_needed_by(areas: list[dict[str, Any]]) -> set[str]:
+    out: set[str] = set()
+    for a in areas:
+        if (a.get("kind") or "elevation") != "elevation":
+            continue
+        try:
+            minlon, minlat, maxlon, maxlat = (float(v) for v in a["bbox"])
+        except (KeyError, TypeError, ValueError):
+            continue
+        provider = a.get("provider") or "copernicus"
+        for lat in range(int(math.floor(minlat)), int(math.floor(maxlat)) + 1):
+            for lon in range(int(math.floor(minlon)), int(math.floor(maxlon)) + 1):
+                out.add(dem_filename(provider, lat, lon))
+    return out
+
+
+@router.delete("/api/library/{name}")
+def delete_area_data(name: str) -> dict[str, Any]:
+    """Delete everything of a saved elevation area: the catalog entry, its
+    ArcGIS tiles, the published WebP set when it is this area's, the source
+    DEMs no other saved area needs, and its job history. Big trees go to the
+    trash at once and are removed in the background (``trash`` in
+    GET /api/library shows the progress)."""
+    area = _area(name)
+    down = jobs.current_job(tail=0)
+    if down and down.get("state") in jobs.ACTIVE_STATES and down.get("name") == name:
+        raise HTTPException(status_code=409, detail=f"{name} is downloading - cancel that download first")
+    engine_note = "engine removed its tiles"
+    try:
+        status, payload = handoff.request("DELETE", f"/api/conversion/{handoff.quote(name)}", timeout=30)
+    except handoff.EngineUnavailable:
+        status, payload = None, None
+    if status is None:
+        # the engine is not running, so nothing can be building: do its part here
+        catalog.delete_areas(name, kind="elevation")
+        removed = cleanup.delete_elevation_outputs(name, area.get("bbox"))
+        engine_note = "engine not running - tiles removed by the data-platform"
+    elif status == 404:
+        catalog.delete_areas(name, kind="elevation")   # an engine without this area: just forget it
+        removed = cleanup.delete_elevation_outputs(name, area.get("bbox"))
+    elif status >= 400:
+        detail = payload.get("detail") if isinstance(payload, dict) else None
+        raise HTTPException(status_code=status, detail=detail or f"engine answered HTTP {status}")
+    else:
+        removed = (payload or {}).get("removed") or {}
+    # source DEMs: only the ones no remaining saved area needs
+    still_needed = _dem_needed_by(list_areas())
+    dems = [f for f in _dem_needed_by([area]) if f not in still_needed]
+    dem_bytes = 0
+    dem_trash: list[Path] = []
+    for fname in dems:
+        path = DEM_ROOT / fname
+        try:
+            size = path.stat().st_size
+        except OSError:
+            continue
+        dem_bytes += size
+        dem_trash.append(path)
+    if dem_trash:
+        group = cleanup.TRASH_ROOT / f"{time.strftime('%Y%m%dT%H%M%S')}-dem-{name}"[:200]
+        group.mkdir(parents=True, exist_ok=True)
+        for path in dem_trash:
+            try:
+                os.replace(path, group / path.name)
+            except OSError:
+                pass
+    kept = sum(1 for f in _dem_needed_by([area]) if f in still_needed and (DEM_ROOT / f).is_file())
+    jobs.clear_finished(name)
+    _UNAVAILABLE_CACHE.pop(name, None)
+    cleanup.purge_async()
+    parts = [f"{name} deleted"]
+    if removed.get("arcgis"):
+        parts.append("ArcGIS tiles removed")
+    if removed.get("published"):
+        parts.append("published MapLibre/Cesium set removed (the engine publishes another saved area next)")
+    parts.append(f"{len(dem_trash)} source DEM file(s) removed ({dem_bytes / 1024 ** 2:,.0f} MB)"
+                 + (f", {kept} kept (used by other areas)" if kept else ""))
+    return {"deleted": True, "name": name, "removed": {**removed, "demFiles": len(dem_trash), "demBytes": dem_bytes,
+                                                       "demKept": kept},
+            "engine": engine_note, "message": "; ".join(parts) + ". Disk space is freed in the background."}
 
 
 @router.post("/api/library/refresh", status_code=202)
