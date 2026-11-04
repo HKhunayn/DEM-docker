@@ -26,7 +26,7 @@ from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, JSONResponse, Response
 from pydantic import BaseModel, Field
 
-from . import build_api, fetch_api, imagery_api, library_api, settings_api
+from . import build_api, fetch_api, imagery_api, library_api, settings_api, vector_api, vector_serve
 from .catalog import catalog_items, delete_item, find_item, ingest_file, item_path, load_catalog
 from .config import ROLE, TILE_ROOT
 from .terrain import TerrainSource
@@ -520,6 +520,7 @@ def create_app(role: str = ROLE) -> FastAPI:
             application.include_router(fetch_api.jobs_router, prefix=prefix, **hidden)
             application.include_router(fetch_api.areas_router, prefix=prefix, **hidden)
             application.include_router(imagery_api.router, prefix=prefix, **hidden)
+            application.include_router(vector_api.router, prefix=prefix, **hidden)
         application.include_router(library_api.router)
         application.include_router(library_api.page_router)
         application.include_router(settings_api.router)
@@ -537,6 +538,7 @@ def create_app(role: str = ROLE) -> FastAPI:
         application.include_router(fetch_api.jobs_router)
         application.include_router(fetch_api.areas_router)
         application.include_router(imagery_api.serve_router)
+        application.include_router(vector_serve.router)
         application.include_router(common)
         service = "gis-engine"
         # public (port 5000) entry points only; the build/control API is internal
