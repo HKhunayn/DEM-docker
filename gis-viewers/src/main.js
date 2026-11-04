@@ -10,10 +10,19 @@ import ElevationLayer from "@arcgis/core/layers/ElevationLayer.js";
 import Ground from "@arcgis/core/Ground.js";
 import TileLayer from "@arcgis/core/layers/TileLayer.js";
 import WebTileLayer from "@arcgis/core/layers/WebTileLayer.js";
+import VectorTileLayer from "@arcgis/core/layers/VectorTileLayer.js";
 import * as Cesium from "cesium";
-import {PlatformApi, formatError, imageryMapServer, imageryTemplate, itemBounds, mergeItems, resolveApiUrl, tileUrls} from "./platformApi.js";
+// RTL text (Arabic labels) for MapLibre: the package's own module + wasm,
+// bundled locally (no CDN) and wrapped as the classic script MapLibre loads.
+import rtlModuleSource from "@mapbox/mapbox-gl-rtl-text/rtl.js?raw";
+import rtlWasmUrl from "@mapbox/mapbox-gl-rtl-text/mapbox-gl-rtl-text.wasm?url";
+import {PlatformApi, cleanVectorSelection, formatError, imageryMapServer, imageryTemplate, itemBounds, mergeItems, resolveApiUrl, tileUrls,
+  vectorArcgisStyleUrl, vectorRoles, vectorTileTemplate, vectorTilejsonUrl} from "./platformApi.js";
 import {makePlatformTerrainProvider} from "./cesiumTerrain.js";
 import {ReliefImageryProvider} from "./cesiumRelief.js";
+import {VectorImageryProvider} from "./cesiumVector.js";
+import {simplifyStyle} from "./vectorStyle.js";
+import {rtlPluginSource} from "./rtlPlugin.js";
 import {COLOR_RELIEF_OPACITY, HILLSHADE, MAP_BACKGROUND, colorReliefExpression, hillshadeExaggerationExpression} from "./relief.js";
 import {formatElapsed, isAbortError, templatesKey, withTimeout} from "./uiHelpers.js";
 import {DATA_PLATFORM_HINT, describeTiles, pollDelay, tilesSignature} from "./tilesStatus.js";
@@ -53,6 +62,17 @@ app.innerHTML = `
       <div class="panel-heading imagery-heading"><h2>Imagery</h2></div>
       <select id="imagery-select" aria-label="Imagery set"><option value="">— none —</option></select>
       <div id="imagery-info" class="imagery-info">No imagery sets yet — download one with the data-platform (${DATA_PLATFORM_HINT}, Download data → Imagery).</div>
+      <div class="panel-heading vectors-heading"><h2>Vectors</h2></div>
+      <label class="field-label" for="vector-basemap">Basemap</label>
+      <select id="vector-basemap"><option value="">— none —</option></select>
+      <div class="field-label" id="vector-overlays-label">Overlays</div>
+      <div id="vector-overlays" class="vector-overlays" role="group" aria-labelledby="vector-overlays-label"></div>
+      <div class="vector-lang" role="group" aria-label="Label language">
+        <span class="field-label">Labels</span>
+        <button type="button" data-lang="ar" lang="ar" dir="rtl">العربية</button>
+        <button type="button" data-lang="en" lang="en">English</button>
+      </div>
+      <div id="vector-info" class="imagery-info">No vector sets yet — download one with the data-platform (${DATA_PLATFORM_HINT}, Download data → Vectors).</div>
       <p class="attribution-note">Place search: offline <a href="https://www.geonames.org/" target="_blank" rel="noopener">GeoNames</a> cities (CC-BY 4.0).</p>
     </aside>
     <section id="map" aria-label="Geospatial viewers">
@@ -73,6 +93,10 @@ const mapMessage = document.querySelector("#map-message");
 const reloadButton = document.querySelector("#reload");
 const imageryInfo = document.querySelector("#imagery-info");
 const imagerySelect = document.querySelector("#imagery-select");
+const vectorBasemapSelect = document.querySelector("#vector-basemap");
+const vectorOverlaysEl = document.querySelector("#vector-overlays");
+const vectorInfo = document.querySelector("#vector-info");
+const vectorLangButtons = [...document.querySelectorAll(".vector-lang button")];
 let state = null;
 let selectedItem = null;
 let maplibre = null;
@@ -86,6 +110,7 @@ let arcgisElevationLayer = null;
 let arcgisElevationUrl = null;
 let cesiumImageryLayer = null;
 let cesiumReliefLayer = null;
+let cesiumReliefColour = true;      // false: shade-only relief over a basemap
 let appliedTerrainKey = null;
 let loading = false;
 let selectionToken = 0;
@@ -321,7 +346,7 @@ function applyMapLibreImagery() {
   const set = selectedImagery;
   const url = imageryTemplate(set, platform);
   // An imagery set may cover more than the elevation area: don't mask it.
-  if (maplibre.getLayer("outside-mask")) maplibre.setLayoutProperty("outside-mask", "visibility", url ? "none" : "visible");
+  updateOutsideMask();
   if (!url) return;
   maplibre.addSource("satellite", {
     type: "raster", tiles: [url], tileSize: 256,
@@ -331,14 +356,15 @@ function applyMapLibreImagery() {
   });
   // Above the colour relief AND the hillshade: where the set has tiles the
   // imagery is shown as-is (it already carries real light/shadow); the DEM
-  // relief only shows around it. Below the outside mask (hidden with imagery).
-  maplibre.addLayer({id: "satellite", type: "raster", source: "satellite"},
-                    maplibre.getLayer(OUTSIDE_LAYER.id) ? OUTSIDE_LAYER.id : undefined);
+  // relief only shows around it. Below the vector overlays and the outside
+  // mask (hidden with imagery).
+  maplibre.addLayer({id: "satellite", type: "raster", source: "satellite"}, overlayAnchor());
 }
 
 function applyArcGISImagery() {
   if (!arcgisMap) return;
   if (arcgisImageryLayer) { arcgisMap.layers.remove(arcgisImageryLayer); arcgisImageryLayer.destroy?.(); arcgisImageryLayer = null; }
+  if (!selectedImagery) return;   // "— none —"
   const title = `Imagery · ${selectedImagery.name}`;
   // The engine publishes each imagery set as an ArcGIS tiled MapServer (what
   // other ArcGIS apps connect to by URL); older engines only have XYZ.
@@ -349,7 +375,8 @@ function applyArcGISImagery() {
   arcgisImageryLayer = service
     ? new TileLayer({url: service, title})
     : new WebTileLayer({urlTemplate: url, title, copyright: selectedImagery.attribution || ""});
-  arcgisMap.layers.add(arcgisImageryLayer, 0);
+  // Bottom of map.layers, but above a vector basemap (as in MapLibre).
+  arcgisMap.layers.add(arcgisImageryLayer, arcgisBasemapLayer() ? 1 : 0);
   arcgisImageryLayer.load().catch((error) => setMapMessage(`ArcGIS imagery error: ${formatError(error)}`, "arcgis"));
 }
 
@@ -368,7 +395,395 @@ function applyCesiumImagery() {
       credit: set.attribution || undefined,
     }));
   }
+  orderCesiumLayers();
   cesiumViewer.scene.requestRender();
+}
+
+// ---- vector sets (basemap / borders / imports): one selection drives all
+// three viewers ---------------------------------------------------------------
+// Stacking (bottom -> top):
+//   MapLibre: background, BASEMAP, colour relief (hidden while a basemap is
+//             on), hillshade, imagery, OVERLAYS, outside mask
+//   ArcGIS:   Esri basemap, BASEMAP (map.layers[0]), imagery, OVERLAYS
+//   CesiumJS: BASEMAP, relief (shade only over a basemap), imagery, OVERLAYS
+
+const VECTOR_STORAGE_KEY = "gis-viewers.vectors.v1";
+const VECTOR_PREFIX = "vec:";
+let vectorSelection = {basemap: "", overlays: [], lang: "en"};
+let vectorToken = 0;
+const vectorStyles = new Map();      // `${name}|${updated}|${lang}` -> Promise<style>
+const vectorTileJsons = new Map();   // `${name}|${updated}` -> Promise<TileJSON|null>
+const mapLibreVectors = new Map();   // name -> {key, role, layerIds, sourceIds}
+const arcgisVectors = new Map();     // name -> {key, role, layer}
+let esriBasemap = null;              // Esri basemap while one of ours replaces it
+const cesiumVectors = new Map();     // name -> {key, role, layer}
+
+function savedVectorSelection() {
+  try { return JSON.parse(localStorage.getItem(VECTOR_STORAGE_KEY) || "null"); } catch { return null; }
+}
+
+function saveVectorSelection() {
+  try { localStorage.setItem(VECTOR_STORAGE_KEY, JSON.stringify(vectorSelection)); } catch { /* private mode */ }
+}
+
+/** Active sets in stacking order: [{set, role: "basemap"|"overlay"}]. */
+function activeVectorSets() {
+  const sets = state?.vectors || [];
+  const out = [];
+  const basemap = sets.find((set) => set.kind === "basemap" && set.name === vectorSelection.basemap);
+  if (basemap) out.push({set: basemap, role: "basemap"});
+  for (const set of sets) if (set.kind !== "basemap" && vectorSelection.overlays.includes(set.name)) out.push({set, role: "overlay"});
+  return out;
+}
+
+function activeBasemap() {
+  return activeVectorSets().find(({role}) => role === "basemap")?.set || null;
+}
+
+function vectorKey(set, role, lang) {
+  return `${set.name}|${set.updated ?? ""}|${role}|${lang}`;
+}
+
+function setLabel(set) {
+  return String(set?.label || set?.name || "?");
+}
+
+function vectorStyle(set, lang) {
+  const key = `${set.name}|${set.updated ?? ""}|${lang}`;
+  if (!vectorStyles.has(key)) {
+    const promise = api.vectorStyle(set, {lang, flavor: "light"});
+    promise.catch(() => vectorStyles.delete(key));
+    vectorStyles.set(key, promise);
+  }
+  return vectorStyles.get(key);
+}
+
+function vectorTileJson(set) {
+  const key = `${set.name}|${set.updated ?? ""}`;
+  if (!vectorTileJsons.has(key)) {
+    const url = vectorTilejsonUrl(set, platform);
+    // Optional: the contract's fixed tile path is the fallback.
+    vectorTileJsons.set(key, url ? api.getJson(url, `TileJSON of ${set.name}`).catch(() => { vectorTileJsons.delete(key); return null; }) : Promise.resolve(null));
+  }
+  return vectorTileJsons.get(key);
+}
+
+let vectorPanelKey = null;
+
+function renderVectorPanel() {
+  const sets = state?.vectors || [];
+  const {basemaps, overlays} = vectorRoles(sets);
+  // Rebuild the controls only when the set list changes; otherwise just sync
+  // them (keeps keyboard focus on the checkbox / button the user used).
+  const key = JSON.stringify(sets.map((set) => [set.name, set.kind, set.label, set.minzoom, set.maxzoom, set.attribution]));
+  if (key !== vectorPanelKey) {
+    vectorPanelKey = key;
+    buildVectorControls(basemaps, overlays);
+  }
+  vectorBasemapSelect.value = vectorSelection.basemap;
+  for (const input of vectorOverlaysEl.querySelectorAll("input[type=checkbox]")) input.checked = vectorSelection.overlays.includes(input.value);
+  for (const button of vectorLangButtons) {
+    const active = button.dataset.lang === vectorSelection.lang;
+    button.classList.toggle("active", active);
+    button.setAttribute("aria-pressed", String(active));
+  }
+  if (!sets.length) {
+    vectorInfo.textContent = `No vector sets yet — download one with the data-platform (${DATA_PLATFORM_HINT}, Download data → Vectors).`;
+    return;
+  }
+  const active = activeVectorSets();
+  const attributions = [...new Set(active.map(({set}) => set.attribution).filter(Boolean))];
+  vectorInfo.textContent = active.length
+    ? `${active.map(({set, role}) => `${role === "basemap" ? "Basemap" : "Overlay"}: ${setLabel(set)}`).join(" · ")}${attributions.length ? ` · ${attributions.join(" · ")}` : ""}`
+    : `${sets.length} vector set(s) available · none shown`;
+}
+
+function buildVectorControls(basemaps, overlays) {
+  vectorBasemapSelect.replaceChildren(
+    new Option(basemaps.length ? "— none —" : "— no basemap sets —", ""),
+    ...basemaps.map((set) => new Option(`${setLabel(set)} · z${set.minzoom ?? "?"}–${set.maxzoom ?? "?"}`, set.name)),
+  );
+  vectorBasemapSelect.value = vectorSelection.basemap;
+  vectorBasemapSelect.disabled = !basemaps.length;
+  vectorOverlaysEl.replaceChildren(...(overlays.length ? overlays.map((set) => el("label", {className: "vector-overlay", title: set.attribution || ""},
+    el("input", {type: "checkbox", value: set.name, checked: vectorSelection.overlays.includes(set.name),
+      onchange: (event) => toggleOverlay(set.name, event.target.checked)}),
+    el("span", {text: setLabel(set)}),
+    el("small", {text: `${set.kind} · z${set.minzoom ?? "?"}–${set.maxzoom ?? "?"}`}))) : [el("span", {className: "vector-empty", text: "— no overlay sets —"})]));
+}
+
+function toggleOverlay(name, on) {
+  const overlays = vectorSelection.overlays.filter((other) => other !== name);
+  if (on) overlays.push(name);
+  vectorSelection = {...vectorSelection, overlays};
+  saveVectorSelection();
+  applyVectors();
+}
+
+vectorBasemapSelect.addEventListener("change", () => {
+  vectorSelection = {...vectorSelection, basemap: vectorBasemapSelect.value};
+  saveVectorSelection();
+  applyVectors();
+});
+
+for (const button of vectorLangButtons) {
+  button.addEventListener("click", () => {
+    if (vectorSelection.lang === button.dataset.lang) return;
+    vectorSelection = {...vectorSelection, lang: button.dataset.lang};
+    saveVectorSelection();
+    applyVectors();
+  });
+}
+
+/** Per-viewer error banner (transient: one failing set must not pin it). */
+function reportVectorErrors(view) {
+  return (errors) => {
+    if (errors?.length) setMapMessage(`${VIEWER_LABELS[view]} vector error: ${errors.join("; ")}`, view, {timeout: 12000});
+    return errors;
+  };
+}
+
+/** Apply the vector selection to every viewer, with progress + result. */
+async function applyVectors({announce = true} = {}) {
+  const token = ++vectorToken;
+  renderVectorPanel();
+  const active = activeVectorSets();
+  const lang = vectorSelection.lang === "ar" ? "العربية" : "English";
+  if (announce) setBusyStatus(active.length ? `Loading ${active.length} vector set(s) (labels: ${lang}) in MapLibre, ArcGIS and CesiumJS` : "Removing vector sets from all viewers");
+  const viewers = [["maplibre", applyMapLibreVectors], ["arcgis", applyArcGISVectors], ["cesium", applyCesiumVectors]];
+  const results = await Promise.all(viewers.map(([view, apply]) =>
+    apply(token).catch((error) => [formatError(error)]).then(reportVectorErrors(view))));
+  if (token !== vectorToken) return;   // superseded by a newer change
+  const failed = viewers.map(([view], index) => (results[index]?.length ? VIEWER_LABELS[view] : null)).filter(Boolean);
+  if (!announce) return;
+  if (failed.length) setStatus(`Vector sets: errors in ${failed.join(", ")} (see the map banner)`, "warning");
+  else if (active.length) setStatus(`Vector sets shown in MapLibre, ArcGIS and CesiumJS: ${active.map(({set}) => setLabel(set)).join(", ")} · labels ${lang}`, "success");
+  else setStatus("Vector sets hidden in all viewers", "success");
+}
+
+// ---- MapLibre ----
+
+/** First layer above which overlays/imagery must stay: the lowest overlay, else the mask. */
+function overlayAnchor() {
+  if (!maplibre) return undefined;
+  const overlayIds = new Set([...mapLibreVectors.values()].filter((entry) => entry.role === "overlay").flatMap((entry) => entry.layerIds));
+  if (overlayIds.size) {
+    const first = maplibre.getLayersOrder().find((id) => overlayIds.has(id));
+    if (first) return first;
+  }
+  return maplibre.getLayer(OUTSIDE_LAYER.id) ? OUTSIDE_LAYER.id : undefined;
+}
+
+function updateOutsideMask() {
+  if (!maplibre?.getLayer(OUTSIDE_LAYER.id)) return;
+  // Imagery and basemaps may cover more than the elevation area: don't mask them.
+  const unmasked = Boolean(imageryTemplate(selectedImagery, platform)) || [...mapLibreVectors.values()].some((entry) => entry.role === "basemap");
+  maplibre.setLayoutProperty(OUTSIDE_LAYER.id, "visibility", unmasked ? "none" : "visible");
+}
+
+/** Colour relief off under a basemap (the hillshade stays on top of it). */
+function updateMapLibreRelief() {
+  if (!maplibre?.getLayer(COLOR_RELIEF_LAYER.id)) return;
+  const basemap = [...mapLibreVectors.values()].some((entry) => entry.role === "basemap");
+  maplibre.setLayoutProperty(COLOR_RELIEF_LAYER.id, "visibility", basemap ? "none" : "visible");
+  updateOutsideMask();
+}
+
+function removeMapLibreVector(name) {
+  const entry = mapLibreVectors.get(name);
+  mapLibreVectors.delete(name);
+  if (!entry || !maplibre) return;
+  for (const id of entry.layerIds) if (maplibre.getLayer(id)) maplibre.removeLayer(id);
+  for (const id of entry.sourceIds) if (maplibre.getSource(id)) maplibre.removeSource(id);
+}
+
+function addMapLibreVector(set, role, style, key) {
+  const prefix = `${VECTOR_PREFIX}${set.name}:`;
+  const entry = {key, role, layerIds: [], sourceIds: []};
+  mapLibreVectors.set(set.name, entry);
+  // One glyphs URL and one sprite per map: take the engine's from the first
+  // set shown (every set's style points at the same engine assets).
+  const current = maplibre.getStyle();
+  if (style.glyphs && !current.glyphs) maplibre.setGlyphs(style.glyphs);
+  if (style.sprite && !current.sprite) maplibre.setSprite(style.sprite);
+  const sources = style.sources || {};
+  for (const [id, source] of Object.entries(sources)) {
+    if (source?.type !== "vector") continue;
+    maplibre.addSource(`${prefix}${id}`, {...source, attribution: source.attribution || set.attribution || undefined});
+    entry.sourceIds.push(`${prefix}${id}`);
+  }
+  // Basemap: at the bottom (just above the page background, under the relief
+  // layers); overlays: above relief + imagery, below the outside mask.
+  const before = role === "basemap" ? (maplibre.getLayer(COLOR_RELIEF_LAYER.id) ? COLOR_RELIEF_LAYER.id : maplibre.getLayersOrder()[1]) : (maplibre.getLayer(OUTSIDE_LAYER.id) ? OUTSIDE_LAYER.id : undefined);
+  for (const layer of style.layers || []) {
+    // Background layers would paint the whole world; the set's own fills
+    // (earth / water) cover its area.
+    if (layer.type === "background" || !layer.source || !entry.sourceIds.includes(`${prefix}${layer.source}`)) continue;
+    const id = `${prefix}${layer.id}`;
+    maplibre.addLayer({...layer, id, source: `${prefix}${layer.source}`}, before);
+    entry.layerIds.push(id);
+  }
+  if (!entry.layerIds.length) throw new Error(`style of ${set.name} has no drawable layers`);
+}
+
+async function applyMapLibreVectors(token) {
+  if (!maplibre || !mapLibreReady) return [];
+  const wanted = activeVectorSets(); const lang = vectorSelection.lang;
+  const keys = new Map(wanted.map(({set, role}) => [set.name, vectorKey(set, role, lang)]));
+  for (const [name, entry] of [...mapLibreVectors]) if (keys.get(name) !== entry.key) removeMapLibreVector(name);
+  updateMapLibreRelief();
+  const styles = await Promise.allSettled(wanted.map(({set}) => vectorStyle(set, lang)));
+  if (token !== vectorToken || !maplibre) return [];   // a newer selection reconciles
+  const errors = [];
+  wanted.forEach(({set, role}, index) => {
+    if (mapLibreVectors.has(set.name)) return;
+    const result = styles[index];
+    if (result.status === "rejected") { errors.push(`${setLabel(set)}: ${formatError(result.reason)}`); return; }
+    try {
+      addMapLibreVector(set, role, result.value, keys.get(set.name));
+    } catch (error) {
+      removeMapLibreVector(set.name);
+      errors.push(`${setLabel(set)}: ${formatError(error)}`);
+    }
+  });
+  updateMapLibreRelief();
+  return errors;
+}
+
+// ---- ArcGIS ----
+
+function arcgisBasemapLayer() {
+  return [...arcgisVectors.values()].find((entry) => entry.role === "basemap")?.layer || null;
+}
+
+function removeArcGISVector(name) {
+  const entry = arcgisVectors.get(name);
+  arcgisVectors.delete(name);
+  if (!entry || !arcgisMap) return;
+  arcgisMap.layers.remove(entry.layer);
+  destroyQuietly(entry.layer);
+}
+
+async function applyArcGISVectors(token) {
+  if (!arcgisMap) return [];
+  const wanted = activeVectorSets(); const lang = vectorSelection.lang;
+  const keys = new Map(wanted.map(({set, role}) => [set.name, vectorKey(set, role, lang)]));
+  for (const [name, entry] of [...arcgisVectors]) if (keys.get(name) !== entry.key) removeArcGISVector(name);
+  // Our vector basemap replaces Esri's: hide its base AND reference (label)
+  // layers, or Esri's English labels draw on top of ours.
+  // (its layers load lazily, so toggling their visibility is unreliable:
+  // take the whole Esri basemap off the map and put the same object back).
+  const ownBasemap = wanted.some(({role}) => role === "basemap");
+  if (ownBasemap && arcgisMap.basemap) { esriBasemap = arcgisMap.basemap; arcgisMap.basemap = null; }
+  else if (!ownBasemap && !arcgisMap.basemap && esriBasemap) arcgisMap.basemap = esriBasemap;
+  const errors = []; const loads = [];
+  for (const {set, role} of wanted) {
+    if (arcgisVectors.has(set.name)) continue;
+    // The service's root.json style in the chosen label language (its source
+    // resolves back to the VectorTileServer).
+    const url = vectorArcgisStyleUrl(set, platform, {lang, flavor: "light"});
+    if (!url) { errors.push(`${setLabel(set)}: no VectorTileServer URL`); continue; }
+    const layer = new VectorTileLayer({url, title: `${role === "basemap" ? "Basemap" : "Vectors"} · ${setLabel(set)}`});
+    arcgisVectors.set(set.name, {key: keys.get(set.name), role, layer});
+    // Basemap at the bottom of map.layers (under imagery), overlays on top;
+    // both drape on the elevation surface of the SceneView.
+    if (role === "basemap") arcgisMap.layers.add(layer, 0); else arcgisMap.layers.add(layer);
+    loads.push(withTimeout(layer.load(), 20000)
+      .then((result) => { if (result?.timedOut) errors.push(`${setLabel(set)}: VectorTileServer still loading after 20 s`); })
+      .catch((error) => {
+        if (isAbortError(error)) return;
+        errors.push(`${setLabel(set)}: ${formatError(error)}`);
+        if (arcgisVectors.get(set.name)?.layer === layer) removeArcGISVector(set.name);
+      }));
+  }
+  await Promise.all(loads);
+  return token === vectorToken ? errors : [];
+}
+
+// ---- CesiumJS ----
+
+/** Imagery stacking, bottom -> top: basemap, relief, imagery, overlays. */
+function orderCesiumLayers() {
+  if (!cesiumViewer) return;
+  const layers = cesiumViewer.imageryLayers;
+  const entries = [...cesiumVectors.values()];
+  const order = [
+    entries.find((entry) => entry.role === "basemap")?.layer,
+    cesiumReliefLayer,
+    cesiumImageryLayer,
+    ...activeVectorSets().filter(({role}) => role === "overlay").map(({set}) => cesiumVectors.get(set.name)?.layer),
+  ];
+  for (const layer of order) if (layer && layers.contains(layer)) layers.raiseToTop(layer);
+  cesiumViewer.scene.requestRender();
+}
+
+function removeCesiumVector(name) {
+  const entry = cesiumVectors.get(name);
+  cesiumVectors.delete(name);
+  if (entry && cesiumViewer) cesiumViewer.imageryLayers.remove(entry.layer, true);
+}
+
+const cesiumTileErrors = {count: 0, timer: null};
+function cesiumTileError(set) {
+  return (error) => {
+    // Batched: a failing set produces many tile errors at once.
+    cesiumTileErrors.count += 1;
+    cesiumTileErrors.last = `${setLabel(set)}: ${formatError(error)}`;
+    if (cesiumTileErrors.timer) return;
+    cesiumTileErrors.timer = setTimeout(() => {
+      setMapMessage(`CesiumJS vector tiles: ${cesiumTileErrors.count} failed (${cesiumTileErrors.last})`, "cesium", {timeout: 8000});
+      cesiumTileErrors.count = 0; cesiumTileErrors.timer = null;
+    }, 1500);
+  };
+}
+
+async function applyCesiumVectors(token) {
+  if (!cesiumViewer) return [];
+  const wanted = activeVectorSets(); const lang = vectorSelection.lang;
+  const keys = new Map(wanted.map(({set, role}) => [set.name, vectorKey(set, role, lang)]));
+  for (const [name, entry] of [...cesiumVectors]) if (keys.get(name) !== entry.key) removeCesiumVector(name);
+  // Shade-only relief over a basemap, full colour relief without one.
+  if (cesiumReliefColour === Boolean(activeBasemap())) setCesiumRelief();
+  const loaded = await Promise.allSettled(wanted.map(({set}) => Promise.all([vectorStyle(set, lang), vectorTileJson(set)])));
+  if (token !== vectorToken || !cesiumViewer) return [];
+  const errors = [];
+  wanted.forEach(({set, role}, index) => {
+    if (cesiumVectors.has(set.name)) return;
+    const result = loaded[index];
+    if (result.status === "rejected") { errors.push(`${setLabel(set)}: ${formatError(result.reason)}`); return; }
+    const [style, tileJson] = result.value;
+    try {
+      const sourceId = style?.sources?.[set.name] ? set.name : undefined;
+      const bounds = Array.isArray(tileJson?.bounds) && tileJson.bounds.length === 4 ? tileJson.bounds : set.bbox;
+      const maxzoom = Number.isFinite(tileJson?.maxzoom) ? tileJson.maxzoom : set.maxzoom;
+      const provider = new VectorImageryProvider({
+        template: vectorTileTemplate(set, tileJson, platform),
+        bounds, minzoom: set.minzoom, maxzoom, lang,
+        layers: simplifyStyle(style, sourceId),
+        credit: set.attribution || undefined,
+        onError: cesiumTileError(set),
+      });
+      cesiumVectors.set(set.name, {key: keys.get(set.name), role, layer: cesiumViewer.imageryLayers.addImageryProvider(provider)});
+    } catch (error) {
+      errors.push(`${setLabel(set)}: ${formatError(error)}`);
+    }
+  });
+  orderCesiumLayers();
+  return errors;
+}
+
+// ---- MapLibre RTL text plugin (Arabic labels), loaded lazily, local only --
+
+function installRtlTextPlugin() {
+  try {
+    if (maplibregl.getRTLTextPluginStatus() !== "unavailable") return;
+    const wasm = new URL(rtlWasmUrl, window.location.href).href;
+    const script = new Blob([rtlPluginSource(rtlModuleSource, wasm)], {type: "text/javascript"});
+    maplibregl.setRTLTextPlugin(URL.createObjectURL(script), true)
+      .catch((error) => setMapMessage(`Arabic labels unavailable in MapLibre (RTL text plugin): ${formatError(error)}`, "maplibre", {timeout: 12000}));
+  } catch (error) {
+    setMapMessage(`Arabic labels unavailable in MapLibre (RTL text plugin): ${formatError(error)}`, "maplibre", {timeout: 12000});
+  }
 }
 
 // ---- ArcGIS elevation: a loaded ElevationLayer ignores a new .url, so the
@@ -443,13 +858,15 @@ function resetMapLibreRelief(terrain) {
   for (const id of [HILLSHADE_LAYER.id, COLOR_RELIEF_LAYER.id]) if (maplibre.getLayer(id)) maplibre.removeLayer(id);
   if (maplibre.getSource("relief")) maplibre.removeSource("relief");
   maplibre.addSource("relief", reliefSource(terrain, terrainMaxzoom()));
-  const above = maplibre.getLayer("satellite") ? "satellite" : OUTSIDE_LAYER.id;
+  const above = maplibre.getLayer("satellite") ? "satellite" : overlayAnchor();
   maplibre.addLayer(COLOR_RELIEF_LAYER, above);
   maplibre.addLayer(HILLSHADE_LAYER, above);
   maplibre.getSource("outside")?.setData(outsideMask());
+  updateMapLibreRelief();
 }
 
 function createMapLibre() {
+  installRtlTextPlugin();
   const terrain = terrainTemplates();
   const maxzoom = terrainMaxzoom();
   const demSource = () => ({type: "raster-dem", tiles: terrain, tileSize: state.terrain?.tileSize || 256, encoding: state.terrain?.encoding || "terrarium", maxzoom});
@@ -487,6 +904,7 @@ function createMapLibre() {
     maplibre.setTerrain({source: "terrain", exaggeration: 1.4});
     mapLibreReady = true;
     applyMapLibreImagery();
+    applyMapLibreVectors(vectorToken).then(reportVectorErrors("maplibre"));
   });
   maplibre.on("error", (event) => {
     if (!event.error) return;
@@ -504,6 +922,7 @@ async function createArcGIS() {
   arcgisView = new SceneView({container: "arcgis", map: arcgisMap, center: itemCenter(selectedItem), zoom: itemZoom(selectedItem), qualityProfile: "high"});
   if (import.meta.env.DEV) window.__viewers = Object.assign(window.__viewers || {}, {arcgis: arcgisView});
   applyArcGISImagery();
+  applyArcGISVectors(vectorToken).then(reportVectorErrors("arcgis"));
   await arcgisView.when();
   watchArcGIS();
   setArcGISElevation(serviceForItem(selectedItem));
@@ -516,7 +935,10 @@ function setCesiumRelief() {
   if (!cesiumViewer) return;
   if (cesiumReliefLayer) { cesiumViewer.imageryLayers.remove(cesiumReliefLayer, true); cesiumReliefLayer = null; }
   try {
-    // Index 0: under the imagery set.
+    // Under the imagery set (index 0, or just above a vector basemap, where it
+    // is drawn as shade only: like MapLibre, which hides the colour relief and
+    // keeps the hillshade over a basemap). orderCesiumLayers() sorts it.
+    cesiumReliefColour = !activeBasemap();
     cesiumReliefLayer = cesiumViewer.imageryLayers.addImageryProvider(new ReliefImageryProvider({
       template: terrainTemplates()[0],
       // Only shade where the platform has DEM coverage (outside it the
@@ -525,11 +947,12 @@ function setCesiumRelief() {
       // Cesium over-zooms the maxzoom relief beyond it.
       maxzoom: terrainMaxzoom(),
       tileSize: state?.terrain?.tileSize || 256,
-      colour: true,
+      colour: cesiumReliefColour,
     }), 0);
   } catch (error) {
     setMapMessage(`Cesium relief error: ${formatError(error)}`, "cesium");
   }
+  orderCesiumLayers();
   cesiumViewer.scene.requestRender();
 }
 
@@ -590,6 +1013,7 @@ async function createCesium() {
   viewer.scene.globe.depthTestAgainstTerrain = true;
   setCesiumRelief();
   applyCesiumImagery();
+  applyCesiumVectors(vectorToken).then(reportVectorErrors("cesium"));
   await setCesiumTerrain();
   watchCesium();
   if (lastCamera) applyCamera("cesium", lastCamera); else cesiumFrame(selectedItem, 0);
@@ -607,7 +1031,7 @@ async function startViewers() {
       createMapLibre();
       setViewerFailure("maplibre", "");
     } catch (error) {
-      destroyQuietly(maplibre); maplibre = null; mapLibreReady = false;
+      destroyQuietly(maplibre); maplibre = null; mapLibreReady = false; mapLibreVectors.clear();
       setViewerFailure("maplibre", `MapLibre failed to start: ${formatError(error)}`);
       failures.push("MapLibre");
     }
@@ -619,7 +1043,7 @@ async function startViewers() {
       .then(() => setViewerFailure("arcgis", ""))
       .catch((error) => {
         destroyQuietly(arcgisView); arcgisView = null; arcgisMap = null;
-        arcgisElevationLayer = null; arcgisElevationUrl = null; arcgisImageryLayer = null;
+        arcgisElevationLayer = null; arcgisElevationUrl = null; arcgisImageryLayer = null; arcgisVectors.clear(); esriBasemap = null;
         setViewerFailure("arcgis", `ArcGIS viewer failed to start: ${formatError(error)}`);
         if (!loading) setStatus(`ArcGIS viewer failed to start: ${formatError(error)}`, "warning");
       });
@@ -629,7 +1053,7 @@ async function startViewers() {
       await createCesium();
       setViewerFailure("cesium", "");
     } catch (error) {
-      destroyQuietly(cesiumViewer); cesiumViewer = null; cesiumImageryLayer = null; cesiumReliefLayer = null;
+      destroyQuietly(cesiumViewer); cesiumViewer = null; cesiumImageryLayer = null; cesiumReliefLayer = null; cesiumVectors.clear();
       setViewerFailure("cesium", `CesiumJS failed to start: ${formatError(error)}`);
       failures.push("CesiumJS");
     }
@@ -1125,7 +1549,10 @@ async function loadPlatformState() {
     // Keep the current imagery choice across reloads when it still exists.
     const sets = state.imagery || [];
     selectedImagery = sets.find((set) => set.name === selectedImagery?.name) || (firstLoad ? sets[0] : null) || null;
-    renderCatalog(items); renderDetails(selectedItem); renderImageryPicker();
+    // Vector selection: what the user saved, limited to the sets that exist
+    // now (the saved choice itself is kept for sets that come back later).
+    vectorSelection = cleanVectorSelection(savedVectorSelection(), state.vectors, navigator.language);
+    renderCatalog(items); renderDetails(selectedItem); renderImageryPicker(); renderVectorPanel();
     renderWarnings(state.warnings || []);
     if (!selectedItem) {
       setStatus("Platform connected · no saved areas", "warning");
@@ -1138,6 +1565,7 @@ async function loadPlatformState() {
       setBusyStatus("Platform reloaded · refreshing viewers");
       refreshTileSources();
       setImagery(selectedImagery, {announce: false});
+      applyVectors({announce: false});
     } else {
       setBusyStatus("Platform connected · starting viewers");
     }

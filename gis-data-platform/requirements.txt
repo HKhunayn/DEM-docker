@@ -5,6 +5,8 @@ fastapi==0.162.0
 uvicorn[standard]==0.54.0
 numpy==2.5.4
 Pillow==13.0.0
+# streaming multipart parser for vector file uploads (POST /api/vectors/import)
+python-multipart==0.0.33
 
 # heightmap-30m DEM engine (bundled in engine/) - fetch/build/verify jobs
 #   rasterio: GeoTIFF/COG read + reprojection (manylinux wheel, no system GDAL)
@@ -12,3 +14,6 @@ Pillow==13.0.0
 rasterio==1.5.2
 requests==2.34.2
 remotezip==0.12.6
+
+# vector sets: explode Protomaps .pmtiles extracts into z/x/y.pbf (engine)
+pmtiles==3.8.1

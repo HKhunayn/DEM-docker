@@ -36,8 +36,8 @@ button.quiet { padding: .25rem .55rem; }
 @media (max-width: 720px) { main { grid-template-columns: 1fr; grid-template-rows: auto minmax(0, 1fr); } aside { max-height: 35vh; border-right: 0; border-bottom: 1px solid #293954; } }
 .esri-view, .cesium-viewer { height: 100%; width: 100%; }
 .cesium-widget-credits { display: none !important; }
-.imagery-heading { margin-top: 1.2rem; padding-top: .85rem; border-top: 1px solid #293954; }
-#imagery-select { width: 100%; margin-top: .6rem; padding: .4rem .5rem; color: #e8edf5; background: #17263d; border: 1px solid #385174; border-radius: .35rem; font: inherit; font-size: .8rem; }
+.imagery-heading, .vectors-heading { margin-top: 1.2rem; padding-top: .85rem; border-top: 1px solid #293954; }
+#imagery-select, #vector-basemap { width: 100%; margin-top: .6rem; padding: .4rem .5rem; color: #e8edf5; background: #17263d; border: 1px solid #385174; border-radius: .35rem; font: inherit; font-size: .8rem; }
 .imagery-info { margin-top: .5rem; font-size: .75rem; line-height: 1.4; color: #9bb1cc; }
 
 /* Partial-load warnings (optional platform parts that failed) */
@@ -67,3 +67,15 @@ button:disabled, button:disabled:hover { opacity: .55; cursor: progress; backgro
 .tiles-banner.info { background: rgba(14, 32, 58, .93); border: 1px solid #4f8cff; color: #dce8ff; }
 .tiles-banner.warning { background: rgba(48, 36, 10, .93); border: 1px solid #c99a2e; color: #ffe7b0; }
 .tiles-banner.hidden { display: none; }
+
+/* Vectors panel (basemap select, overlay checkboxes, label language) */
+.field-label { display: block; margin: .6rem 0 .25rem; font-size: .74rem; color: #9bb1cc; }
+#vector-basemap { margin-top: 0; }
+.vector-overlays { display: grid; gap: .3rem; }
+.vector-overlay { display: grid; grid-template-columns: auto 1fr; align-items: center; column-gap: .45rem; font-size: .78rem; cursor: pointer; }
+.vector-overlay input { margin: 0; accent-color: #49b9e8; }
+.vector-overlay small { grid-column: 2; color: #8fa4bf; font-size: .7rem; }
+.vector-empty { font-size: .75rem; color: #8fa4bf; }
+.vector-lang { display: flex; align-items: center; gap: .35rem; margin-top: .6rem; }
+.vector-lang .field-label { margin: 0 .2rem 0 0; }
+.vector-lang button { padding: .25rem .6rem; font-size: .78rem; }

@@ -249,6 +249,26 @@ How it works:
   `docker compose exec engine python /opt/heightmap-30m/terrainhub.py publish --bbox 0 0 1 1 --root /app/data/tiles`
   (bbox is ignored by publish; the build's tilejson defines the area).
 
+## Vector sets (borders, OSM basemap, your own files)
+
+Download data → **Vectors** on the data-platform (127.0.0.1:5100):
+
+| kind | source | licence | tiles built by |
+|---|---|---|---|
+| Borders | geoBoundaries ADM0/1/2 for every country touching the box (kept whole, never cut at the box) + Natural Earth Arabic names | CC BY 4.0 / public domain | Planetiler |
+| OSM basemap | newest Protomaps daily build, `pmtiles extract --bbox` | ODbL | unpacked as-is (already MVT) |
+| Import | GeoPackage, Shapefile (.zip), GeoJSON, KML/KMZ, FlatGeobuf, CSV (GDAL in the image; no GeoParquet) | yours | Planetiler |
+
+The engine bakes gzip MVT files once (`data/tiles/vector/<set>/z/x/y.pbf`); nginx serves them. Per set, on :5000:
+TileJSON `/tiles/vector-sets/<set>.json`, MapLibre style `/tiles/vector-sets/<set>/style.json?lang=ar|en`,
+ArcGIS `/arcgis/rest/services/<set>/VectorTileServer` (ArcGIS JS 4.34+ / Pro), list `/api/vectors`; fonts (Noto Sans with
+Arabic) and sprites are served locally from the engine image. The viewer has a Vectors panel (basemap + overlays +
+label language) for MapLibre, ArcGIS and Cesium. Contract: `docs/vector-contract.md`.
+
+Measured on this machine: Saudi borders (15 countries) download 130 s + build 14.7 s (556,785 tiles);
+Saudi OSM basemap z0-14 download 62 s (465 MB) + unpack 39.5 s (1,033,029 tiles); serving 348k tiles/s, p99 0.33 ms
+(50 concurrent). Tool choice benchmark: `C:\Users\hisham\Documents\DEM\vector-bench\results.tsv`.
+
 ## Moving the data to another machine (automatic tiling)
 
 `docker-volume-tool.bat` exports a **TRUTH** backup (DEMs + catalog + jobs, no

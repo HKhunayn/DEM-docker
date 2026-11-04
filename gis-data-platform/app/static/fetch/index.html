@@ -117,6 +117,13 @@
     #pipelinelog { margin-top: 6px; max-height: 140px; overflow-y: auto; padding: 6px 8px;
                    background: #101418; color: #b7f5c8; border-radius: 6px;
                    font: 11px/1.5 ui-monospace, Consolas, monospace; white-space: pre-wrap; display: none; }
+    .vbox { padding: 8px 10px; border: 1px solid #d5d9de; border-radius: 8px; margin-top: 6px; }
+    .vbox small { display: block; color: #6b7280; margin-bottom: 4px; }
+    .cbrow { display: block; padding: 2px 0; cursor: pointer; }
+    #vectorfile { width: 100%; font: inherit; }
+    .upbar { position: relative; height: 16px; border-radius: 8px; background: #e5e7eb; overflow: hidden; margin-top: 6px; }
+    .upbar > i { position: absolute; inset: 0 auto 0 0; width: 0; background: #2563eb; transition: width .3s; }
+    .upbar > span { position: absolute; inset: 0; text-align: center; font-size: 11px; font-weight: 700; line-height: 16px; color: #111827; }
   </style>
 </head>
 <body>
@@ -134,6 +141,7 @@
       <div class="modes" role="tablist" aria-label="data type">
         <button id="mode-elevation" class="on" type="button" data-mode="elevation">Elevation (DEM)</button>
         <button id="mode-imagery" type="button" data-mode="imagery">Imagery</button>
+        <button id="mode-vector" type="button" data-mode="vector">Vectors</button>
       </div>
       <h1 id="title">Fetch elevation data</h1>
       <p class="sub" id="subtitle">Shift+drag on the map (or use “Draw box”) to select the area. The data-platform downloads
@@ -185,6 +193,20 @@
         <div><small>max scene cloud %</small><input id="maxcloud" type="number" value="20" min="0" max="100" step="1"></div>
         <div><small style="color:#6b7280">raw Sentinel-2 scenes are mosaicked locally: per-pixel median of the 5 clearest, cloud-masked</small></div>
       </div>
+      <div id="vectoropts" style="display:none; margin-top:8px">
+        <div id="vectorlevels" class="vbox">
+          <small>administrative levels (geoBoundaries; Natural Earth where a country has none)</small>
+          <label class="cbrow"><input type="checkbox" class="lvl" id="lvl0" value="0" checked> ADM0 — countries</label>
+          <label class="cbrow"><input type="checkbox" class="lvl" id="lvl1" value="1" checked> ADM1 — provinces / regions</label>
+          <label class="cbrow"><input type="checkbox" class="lvl" id="lvl2" value="2" checked> ADM2 — districts</label>
+        </div>
+        <div id="vectorimport" class="vbox" style="display:none">
+          <small>file to import (GeoPackage, zipped Shapefile, GeoJSON, KML/KMZ, FlatGeobuf, CSV …)</small>
+          <input id="vectorfile" type="file">
+          <small id="vectorformats" style="display:block; color:#6b7280"></small>
+          <div id="uploadbar" class="upbar" style="display:none"><i></i><span></span></div>
+        </div>
+      </div>
 
       <h2>3 · Detail</h2>
       <div class="grid">
@@ -216,6 +238,7 @@
       <a class="button" id="service" href="#" style="display:none" target="_blank" rel="noopener">Open dataset service →</a>
       <a class="button" id="tilejson" href="#" target="_blank" rel="noopener">Terrain tilejson</a>
       <a class="button" id="imagerylist" href="#" target="_blank" rel="noopener">Imagery sets</a>
+      <a class="button" id="vectorlist" href="#" target="_blank" rel="noopener">Vector sets</a>
     </div>
   </div>
 
@@ -268,9 +291,11 @@
     const map = L.map("map", { zoomControl: true, boxZoom: false }).setView([45.8, 6.9], 8);
     let nameDirty = false, lastName = null;
     let areasCache = [], providers = [];
-    const providerLists = { elevation: [], imagery: [] };
-    const providerErrors = { elevation: "", imagery: "" };
+    const providerLists = { elevation: [], imagery: [], vector: [] };
+    const providerErrors = { elevation: "", imagery: "", vector: "" };
     let mode = "elevation";
+    let vZoomDirty = false;          // vector mode: user typed a max zoom (keep it on provider change)
+    let uploadXhr = null;            // running file upload (Vectors → Import)
     let imageryUnavailable = "";   // set when the running server has no imagery API
     let jobBusy = false;
     const MODE_TEXT = {
@@ -289,6 +314,13 @@
         namehint: "imagery set name (served by the engine at /tiles/imagery-sets/<name>; picked up by the viewers)",
         go: "Fetch imagery", zooms: [0, 1], maxzoomMin: 0, maxzoomMax: 15,
       },
+      vector: {
+        title: "Fetch vector data",
+        sub: "Borders: Shift+drag (or “Draw box”) to select the area; the full borders (admin levels) of every country touching it are kept whole — never cut at the box edge. OSM basemap: a full OpenStreetMap vector basemap (roads, buildings, water, places) cut from the newest Protomaps daily build. Import: upload your own file. The engine builds vector tiles for MapLibre, Cesium and ArcGIS.",
+        note: "Borders: geoBoundaries (CC BY 4.0) + Natural Earth (public domain). OSM basemap: © OpenStreetMap contributors (<b>ODbL</b> — attribution required; share-alike for derived databases). Imports keep their own licence.",
+        namehint: "vector set name (letters, digits, _ and -; served by the engine at /tiles/vector-sets/<name>)",
+        go: "Download & build", zooms: [0, 13], maxzoomMin: 0, maxzoomMax: 15,
+      },
     };
     function goBlocked() { return mode === "imagery" && imageryUnavailable; }
     function setMode(next, keepFields) {
@@ -301,8 +333,10 @@
       $("namehint").textContent = t.namehint;
       $("go").textContent = t.go;
       $("maxzoom").min = t.maxzoomMin; $("maxzoom").max = t.maxzoomMax;
-      if (!keepFields) { $("minzoom").value = t.zooms[0]; $("maxzoom").value = t.zooms[1]; nameDirty = false; }
+      if (!keepFields) { $("minzoom").value = t.zooms[0]; $("maxzoom").value = t.zooms[1]; nameDirty = false; vZoomDirty = false; lastVectorProvider = null; }
       providers = providerLists[mode];
+      $("vectoropts").style.display = mode === "vector" ? "" : "none";
+      if (mode !== "vector") $("minzoom").disabled = jobBusy;
       renderProviders();
       updateEst();
       $("go").disabled = jobBusy || Boolean(goBlocked());
@@ -427,7 +461,7 @@
       const firstAvailable = (providers.find((p) => p.available) || {}).id;
       const isScenes = (id) => (providers.find((p) => p.id === id) || {}).kind === "scenes";
       const sel = (selected && providers.some((p) => p.id === selected)) ? selected
-        : (firstAvailable || (mode === "imagery" ? "s2-earthsearch" : "copernicus"));
+        : (firstAvailable || defaultProvider());
       $("sceneopts").style.display = mode === "imagery" && isScenes(sel) ? "" : "none";
       box.replaceChildren(...providers.map((p) => {
         const input = h("input", { type: "radio", name: "provider", value: p.id });
@@ -437,16 +471,47 @@
         return h("label", { className: `radio ${p.id === sel ? "sel" : ""} ${p.available ? "" : "off"}` },
           input,
           h("b", { text: p.label ?? p.id }),
-          h("small", { text: `${p.license ?? ""}${p.maxzoom != null ? ` · up to z${p.maxzoom}` : ""}` }),
-          p.available ? null : h("small", { className: "warn", text: `unavailable — ${p.reason || "not installed"}` }));
+          h("small", { text: `${p.license ?? ""}${p.maxzoom != null ? ` · up to z${p.maxzoom}` : ""}${p.build ? ` · build ${p.build}` : ""}` }),
+          p.available ? (p.reason ? h("small", { className: "warn", text: p.reason }) : null)
+            : h("small", { className: "warn", text: `unavailable — ${p.reason || "not installed"}` }));
       }));
+      if (mode === "vector") updateVectorOpts(sel);
     }
+    function defaultProvider() { return mode === "imagery" ? "s2-earthsearch" : mode === "vector" ? "borders" : "copernicus"; }
     function selectedProvider() {
       const el = document.querySelector("input[name=provider]:checked");
-      return el ? el.value : (mode === "imagery" ? "s2-earthsearch" : "copernicus");
+      return el ? el.value : defaultProvider();
+    }
+    // Vectors: levels for borders, file picker for import, provider default max zoom
+    let lastVectorProvider = null;
+    function updateVectorOpts(sel) {
+      const p = providers.find((x) => x.id === sel) || {};
+      $("vectorlevels").style.display = sel === "borders" ? "" : "none";
+      $("vectorimport").style.display = sel === "import" ? "" : "none";
+      $("minzoom").disabled = jobBusy || sel === "import";
+      if (sel === "import") {
+        const exts = Array.isArray(p.extensions) ? p.extensions : [];
+        $("vectorformats").textContent = exts.length
+          ? `accepted: ${exts.join(" ")} · max ${fmtBytes(p.maxBytes)} · the box on the map is not used (the extent comes from the data)`
+          : "";
+        $("vectorfile").accept = exts.join(",");
+      }
+      if (sel !== lastVectorProvider) {
+        lastVectorProvider = sel;
+        if (!vZoomDirty && p.defaultMaxzoom != null) $("maxzoom").value = p.defaultMaxzoom;
+        if (p.maxzoom != null) $("maxzoom").max = p.maxzoom;
+        if (sel === "import") $("minzoom").value = 0;
+        nameDirty = false;
+      }
+    }
+    function fmtBytes(v) {
+      let n = Number(v); if (!Number.isFinite(n)) return "?";
+      const u = ["B", "KB", "MB", "GB", "TB"]; let i = 0;
+      while (n >= 1024 && i < u.length - 1) { n /= 1024; i++; }
+      return `${n.toFixed(n >= 100 || i === 0 ? 0 : 1)} ${u[i]}`;
     }
     async function loadProviders(kind) {
-      const path = kind === "imagery" ? "api/imagery/providers" : "api/fetch/providers";
+      const path = kind === "imagery" ? "api/imagery/providers" : kind === "vector" ? "api/vectors/providers" : "api/fetch/providers";
       if (kind === mode) $("providers").replaceChildren(h("div", { className: "loading", text: "loading providers…" }));
       try {
         const info = await api(path);
@@ -515,6 +580,20 @@
     function updateEst() {
       const b = getBBox();
       const est = $("est");
+      if (mode === "vector" && selectedProvider() === "import") {
+        updateSelection(b);
+        const f = $("vectorfile").files && $("vectorfile").files[0];
+        const prov = providers.find((p) => p.id === "import") || {};
+        if (!nameDirty) $("name").value = autoName(b);
+        const lines = [h("b", { text: "import" })];
+        if (!f) lines.push(h("br"), "choose a file above");
+        else {
+          lines.push(h("br"), `${f.name} · ${fmtBytes(f.size)} — uploaded to the data-platform, converted to a GeoPackage (EPSG:4326), then built into tiles z0–${$("maxzoom").value} by the engine`);
+          if (prov.maxBytes && f.size > prov.maxBytes) lines.push(h("br"), h("span", { className: "over", text: `larger than the ${fmtBytes(prov.maxBytes)} upload limit (GIS_INGEST_MAX_BYTES)` }));
+        }
+        est.replaceChildren(...lines);
+        return;
+      }
       if (!updateSelection(b)) { est.replaceChildren(); return; }
       if (!nameDirty) $("name").value = autoName(b);
       const zmin = +$("minzoom").value, zmax = +$("maxzoom").value;
@@ -526,7 +605,19 @@
       const tiles = tileCount(b, zmin, zmax);
       const lines = [h("b", { text: "estimate" })];
       const line = (text, cls) => lines.push(h("br"), cls ? h("span", { className: cls, text }) : text);
-      if (mode === "imagery") {
+      if (mode === "vector") {
+        const prov = providers.find((p) => p.id === selectedProvider()) || {};
+        if (prov.id === "protomaps") {
+          line(`basemap tiles z${zmin}–${zmax}: ${tiles.toLocaleString("en-US")} (one pmtiles extract, then exploded to files by the engine)`);
+          line(`download size: roughly ${fmtBytes(tiles * 4096)}–${fmtBytes(tiles * 25000)} (cities are denser than desert/sea)`);
+          if (prov.maxTiles && tiles > prov.maxTiles) line(`over the ${prov.maxTiles.toLocaleString("en-US")} tiles/extract limit — select a smaller area or a lower max zoom`, "over");
+          if (prov.maxzoom != null && zmax > prov.maxzoom) line(`max zoom exceeds the build's z${prov.maxzoom}`, "over");
+        } else {
+          const lv = [...document.querySelectorAll("input.lvl:checked")].map((el) => `ADM${el.value}`);
+          line(`levels: ${lv.length ? lv.join(", ") : "none selected"} · tiles z${zmin}–${zmax} (built by the engine)`, lv.length ? "" : "over");
+          line("every country touching the box: one small geoBoundaries download per country/level (cached), kept whole (not cut at the box)");
+        }
+      } else if (mode === "imagery") {
         const prov = providers.find((p) => p.id === selectedProvider());
         line(`imagery tiles to download: ${tiles} (z${zmin}–${zmax})`);
         line(`download size: ~${Math.max(0.1, tiles * 0.02).toFixed(1)} MB (≈20 KB/tile JPEG)`);
@@ -544,11 +635,23 @@
       est.replaceChildren(...lines);
     }
     $("minzoom").addEventListener("change", updateEst);
-    $("maxzoom").addEventListener("change", updateEst);
+    $("maxzoom").addEventListener("change", () => { if (mode === "vector") vZoomDirty = true; updateEst(); });
+    document.querySelectorAll("input.lvl").forEach((el) => el.addEventListener("change", updateEst));
+    $("vectorfile").addEventListener("change", () => { nameDirty = false; updateEst(); });
 
     // ---- dataset name: auto-derived from bbox until the user edits it ----
     function autoName(b) {
       const s = (v) => String(v.toFixed(2)).replace("-", "m").replace(".", "p");
+      if (mode === "vector") {
+        const prov = selectedProvider();
+        if (prov === "import") {
+          const f = $("vectorfile").files && $("vectorfile").files[0];
+          const stem = f ? f.name.replace(/\.[^.]*$/, "") : "my_layer";
+          return sanitizeName(stem).replace(/^-+/, "").slice(0, 64) || "my_layer";
+        }
+        if (!b.every(Number.isFinite)) return prov === "protomaps" ? "osm_basemap" : "borders";
+        return `${prov === "protomaps" ? "osm" : "borders"}_${s(b[0])}_${s(b[1])}`;
+      }
       if (mode === "imagery") {
         const world = b[0] <= -179.99 && b[2] >= 179.99 && b[1] <= -85 && b[3] >= 85;
         return world ? `world_${selectedProvider()}` : `img_${s(b[0])}_${s(b[1])}`;
@@ -659,12 +762,14 @@
       $("busy").classList.toggle("on", on);
       if (text) $("busytext").textContent = text;
       ["minlon", "minlat", "maxlon", "maxlat", "minzoom", "maxzoom", "name", "basemap",
-       "mode-elevation", "mode-imagery", "world", "drawbox", "areas", "delarea"].forEach((id) => { const el = $(id); if (el) el.disabled = on; });
+       "mode-elevation", "mode-imagery", "mode-vector", "world", "drawbox", "areas", "delarea", "vectorfile",
+       "lvl0", "lvl1", "lvl2"].forEach((id) => { const el = $(id); if (el) el.disabled = on; });
+      if (!on && mode === "vector" && selectedProvider() === "import") $("minzoom").disabled = true;
       document.querySelectorAll("input[name=provider]").forEach((el) => {
         el.disabled = on || !(providers.find((p) => p.id === el.value) || {}).available;
       });
       if (on && drawMode) setDrawMode(false);
-      $("cancel").style.display = on && tracker.id ? "block" : "none";
+      $("cancel").style.display = on && (tracker.id || uploadXhr) ? "block" : "none";
     }
 
     function sanitizeName(s) {
@@ -719,11 +824,18 @@
       const log = Array.isArray(snap.log) ? snap.log : [];
       const last = log.length ? String(log[log.length - 1]) : "";
       if (snap.state === "queued") return `queued — waiting to start · ${fmtSecs(jobElapsedMs())}`;
-      return `step: ${snap.step || "starting"}` + (last ? ` · ${last}` : "") + ` · ${fmtSecs(jobElapsedMs())}`;
+      const p = snap.progress;
+      const prog = p && (p.phase || p.percent != null)
+        ? ` · ${p.phase || ""}${p.percent != null ? ` ${Number(p.percent).toFixed(p.percent < 10 ? 1 : 0)}%` : ""}${p.bytes != null ? ` · ${fmtBytes(p.bytes)}` : ""}`
+        : "";
+      return `step: ${snap.step || "starting"}` + prog + (last ? ` · ${last}` : "") + ` · ${fmtSecs(jobElapsedMs())}`;
     }
     function renderLive() {
       if (!tracker.id) return;
-      const verb = tracker.kind === "imagery" ? "Downloading imagery" : "Downloading source DEMs";
+      const prov = tracker.last && tracker.last.provider;
+      const verb = tracker.kind === "imagery" ? "Downloading imagery"
+        : tracker.kind === "vector" ? (prov === "import" ? "Importing vector file" : prov === "protomaps" ? "Downloading the OSM basemap" : "Downloading borders")
+        : "Downloading source DEMs";
       const lines = [`${verb}${tracker.name ? ` “${tracker.name}”` : ""}…`];
       if (tracker.cancelling) lines.push("cancelling…");
       lines.push(phaseText());
@@ -780,6 +892,10 @@
       $("service").style.display = "none";
       if (job.state === "done") {
         let text;
+        if (job.kind === "vector") {
+          finishVectorJob(job, name);
+          return;
+        }
         if (job.kind === "imagery") {
           text = `done — ${r.tiles ?? "?"} imagery tiles (${fmtNum((Number(r.bytes) || 0) / 1e6, 2)} MB; `
             + `${r.downloaded ?? "?"} downloaded, ${r.skipped ?? "?"} kept) · set “${name}” is ready in the viewers`;
@@ -849,6 +965,10 @@
       }
     }
     $("cancel").addEventListener("click", async () => {
+      if (uploadXhr) {
+        if (confirm("Stop the upload? Nothing is imported; you can start it again.")) uploadXhr.abort();
+        return;
+      }
       const jobId = tracker.id;
       if (!jobId || tracker.cancelling) return;
       if (!confirm(`Cancel the running job${tracker.name ? ` “${tracker.name}”` : ""}?\n\n`
@@ -874,6 +994,7 @@
       try {
         const job = await api("api/jobs/current?tail=30");
         if (job.kind === "imagery" && mode !== "imagery") setMode("imagery");
+        if (job.kind === "vector" && mode !== "vector") setMode("vector");
         lastName = job.name || null;
         if (ACTIVE.has(job.state)) startTracking(job.id, job.name, job.kind, job);
         else finishJob(job);                         // shows the last result
@@ -900,6 +1021,7 @@
     function setEngineLinks() {
       $("tilejson").href = `${engineUrl}/tiles/terrain.json`;
       $("imagerylist").href = `${engineUrl}/api/imagery`;
+      $("vectorlist").href = `${engineUrl}/api/vectors`;
     }
     setEngineLinks();
     let engineStatusTimer = null;
@@ -1115,8 +1237,242 @@
     });
     $("pipelineclose").addEventListener("click", () => { stopEngineTracking(); engine.name = null; renderPipeline(); });
 
+    // ---- vector sets: upload, job result, engine build progress -----------------
+    // A finished vector download/import is handed to the engine (POST
+    // engine /api/vector/jobs); its build progress comes from api/vectors.
+    const vtrack = { name: null, since: 0, timer: null, ticker: null, set: null, engine: null, handoff: null,
+                     failures: 0, retryAt: 0, final: false, lastOkAt: 0, waitingSince: 0 };
+    function stopVectorTracking() {
+      clearTimeout(vtrack.timer); clearInterval(vtrack.ticker);
+      vtrack.timer = null; vtrack.ticker = null;
+    }
+    function vectorUrls(name) {
+      const n = encodeURIComponent(name);
+      return { tilejson: `${engineUrl}/tiles/vector-sets/${n}.json`, style: `${engineUrl}/tiles/vector-sets/${n}/style.json`,
+               arcgis: `${engineUrl}/arcgis/rest/services/${n}/VectorTileServer` };
+    }
+    function vectorBuildState(set) {
+      const e = set && set.engine;
+      if (!e) return { state: "pending" };
+      const t = Date.parse(e.started || e.finished || "") || 0;
+      const fresh = e.upToDate || t >= vtrack.since - 5000;
+      if (e.current) return { state: "running", e };
+      if (e.queued || e.state === "queued") return { state: "waiting", e };
+      if (e.state === "building") return { state: "running", e };
+      if (e.state === "done" && fresh) return { state: "done", e };
+      if (e.state === "error" && fresh) return { state: "error", e };
+      return { state: "pending", e };
+    }
+    function renderVectorPipeline() {
+      if (!vtrack.name) return;
+      $("pipeline").className = "on";
+      $("pipelinetitle").textContent = `Vector set · “${vtrack.name}”`;
+      const ho = vtrack.handoff || {};
+      const b = vectorBuildState(vtrack.set);
+      const states = { download: "done",
+        handoff: ho.state === "started" || ho.state === "queued" || b.state !== "pending" ? "done" : ho.state === "error" ? "error" : "waiting",
+        build: b.state };
+      const labels = { download: vtrack.set && vtrack.set.kind === "import" ? "converted" : "downloaded", handoff: "handed to engine", build: "engine builds tiles" };
+      $("pipelinesteps").replaceChildren(...["download", "handoff", "build"].map((k) => {
+        const st = states[k] || "pending";
+        const mark = st === "done" ? "✓ " : st === "running" ? "⟳ " : st === "error" ? "✗ " : st === "waiting" ? "⏳ " : "";
+        return h("span", { className: `st ${st}`, text: `${mark}${labels[k]}` });
+      }));
+      const e = b.e || {};
+      let text;
+      if (b.state === "running") {
+        const c = e.current || {};
+        text = `engine: building${c.step ? ` (${c.step})` : ""}${c.percent != null ? ` · ${Number(c.percent).toFixed(0)}%` : ""}`
+          + `${c.elapsed != null ? ` · ${fmtSecs(Number(c.elapsed) * 1000)}` : ""}`;
+      } else if (b.state === "waiting") {
+        text = `queued in the engine${e.position ? ` (position ${e.position})` : ""} — waiting ${fmtSecs(Date.now() - vtrack.waitingSince)}`;
+      } else if (b.state === "done") {
+        text = `built: ${e.tiles != null ? Number(e.tiles).toLocaleString("en-US") + " tiles" : "done"}`
+          + `${e.bytes != null ? `, ${fmtBytes(e.bytes)}` : ""}${e.warning ? ` — ⚠ ${e.warning}` : ""}`;
+      } else if (b.state === "error") {
+        text = `engine build failed: ${e.error || "see the engine log"}`;
+      } else if (vtrack.engine && vtrack.engine.running === false) {
+        text = `engine not running — it builds “${vtrack.name}” when it starts (waiting ${fmtSecs(Date.now() - vtrack.waitingSince)}…)`;
+      } else {
+        text = `waiting for the engine to pick up “${vtrack.name}”… ${fmtSecs(Date.now() - vtrack.waitingSince)}`;
+      }
+      if (vtrack.failures) text += `\nconnection lost — retrying (${vtrack.failures})… next try in ${fmtSecs(Math.max(0, vtrack.retryAt - Date.now()))}`;
+      $("pipelinetext").textContent = text;
+      const log = (e.current && Array.isArray(e.current.log) ? e.current.log : Array.isArray(e.log) ? e.log : []);
+      $("pipelinelog").style.display = log.length ? "block" : "none";
+      $("pipelinelog").textContent = log.slice(-12).join("\n");
+      $("enginecancel").style.display = "none"; $("enginehandoff").style.display = "none";
+      $("pipelineclose").style.display = vtrack.final || (vtrack.engine && vtrack.engine.running === false) ? "inline-block" : "none";
+    }
+    function startVectorTracking(job) {
+      stopVectorTracking(); stopEngineTracking(); engine.name = null;
+      vtrack.name = job.name; vtrack.since = Date.parse(job.started || "") || Date.now();
+      vtrack.handoff = (job.result || {}).handoff || null; vtrack.set = null; vtrack.engine = null;
+      vtrack.failures = 0; vtrack.final = false; vtrack.waitingSince = Date.now();
+      renderVectorPipeline();
+      vtrack.ticker = setInterval(renderVectorPipeline, 1000);
+      pollVectorBuild();
+    }
+    async function pollVectorBuild() {
+      clearTimeout(vtrack.timer);
+      const name = vtrack.name;
+      if (!name || vtrack.final) return;
+      let delay = 2000;
+      try {
+        const data = await api("api/vectors", {}, 15000);
+        if (vtrack.name !== name) return;
+        vtrack.failures = 0; vtrack.lastOkAt = Date.now();
+        vtrack.engine = data.engine || null;
+        vtrack.set = (data.sets || []).find((s) => s.name === name) || null;
+        if (!vtrack.set) { vtrack.final = true; renderVectorPipeline(); setBanner("warn", `vector set “${name}” no longer exists (deleted?)`); return; }
+        const b = vectorBuildState(vtrack.set);
+        if (b.state === "done" || b.state === "error") { finishVectorBuild(b); return; }
+        if (vtrack.engine && vtrack.engine.running === false) delay = 10000;
+      } catch (e) {
+        if (vtrack.name !== name) return;
+        vtrack.failures += 1; delay = backoffDelay(vtrack.failures - 1); vtrack.retryAt = Date.now() + delay;
+      }
+      renderVectorPipeline();
+      vtrack.timer = setTimeout(pollVectorBuild, delay);
+    }
+    function finishVectorBuild(b) {
+      stopVectorTracking();
+      vtrack.final = true;
+      renderVectorPipeline();
+      const name = vtrack.name, u = vectorUrls(name), e = b.e || {};
+      if (b.state === "done") {
+        $("service").textContent = "Open vector TileJSON →";
+        $("service").href = u.tilejson;
+        $("service").style.display = "inline-block";
+        const text = `“${name}” is built and served by the engine — ${e.tiles != null ? Number(e.tiles).toLocaleString("en-US") + " tiles" : "tiles ready"}`
+          + ` · TileJSON ${u.tilejson} · style ${u.style} · ArcGIS ${u.arcgis}`;
+        if (e.warning) setBanner("warn", `⚠ ${text} — with a warning: ${e.warning}`);
+        else setBanner("ok", `✓ ${text}`);
+      } else {
+        setBanner("err", `✗ the engine could not build “${name}”: ${e.error || "see the Data library"}`,
+          { label: "build again", run: () => rehandVector(name) });
+      }
+    }
+    async function rehandVector(name) {
+      setBanner("info", `handing “${name}” to the engine…`);
+      try {
+        const r = await api(`api/vectors/${encodeURIComponent(name)}/build`, { method: "POST" }, 20000);
+        setBanner(r.state === "engine-offline" ? "warn" : "info", `${r.message || r.state}`);
+        startVectorTracking({ name, started: new Date().toISOString(), result: { handoff: r } });
+      } catch (e) {
+        setBanner("err", `✗ could not hand “${name}” to the engine: ${e.message}`, { label: "retry", run: () => rehandVector(name) });
+      }
+    }
+    function finishVectorJob(job, name) {
+      const r = job.result || {};
+      const ho = r.handoff || {};
+      const what = job.provider === "import"
+        ? `imported ${r.features != null ? Number(r.features).toLocaleString("en-US") + " features" : "the file"}${Array.isArray(r.layers) ? ` in ${r.layers.length} layer(s)` : ""}`
+        : job.provider === "protomaps" ? `downloaded the OSM basemap (${fmtBytes(r.sourceBytes)}, Protomaps build ${r.build || "?"})`
+        : `downloaded borders (${Array.isArray(r.countries) ? r.countries.join(", ") : "?"}; ${Array.isArray(r.layers) ? r.layers.map((l) => `${l.id} ${l.features}`).join(", ") : ""})`;
+      const warn = job.warning ? ` — ⚠ ${job.warning}` : "";
+      if (ho.state === "started" || ho.state === "queued") {
+        setBanner(job.warning ? "warn" : "ok", `✓ ${what} for “${name}” — ${ho.message}${warn}`);
+      } else if (ho.state === "engine-offline") {
+        setBanner("warn", `⚠ ${what} for “${name}” — engine offline: it builds the set when it starts${job.warning && !job.warning.includes("engine offline") ? warn : ""}`);
+      } else {
+        setBanner("warn", `⚠ ${what} for “${name}”, but: ${ho.message || "the hand-off to the engine failed"}`,
+          { label: "hand to the engine again", run: () => rehandVector(name) });
+      }
+      startVectorTracking(job);
+    }
+    $("pipelineclose").addEventListener("click", () => { stopVectorTracking(); vtrack.name = null; $("pipeline").className = ""; });
+
+    function setUploadBar(pct, text) {
+      const bar = $("uploadbar");
+      bar.style.display = pct == null ? "none" : "block";
+      bar.querySelector("i").style.width = `${Math.max(0, Math.min(100, pct || 0))}%`;
+      bar.querySelector("span").textContent = text || "";
+    }
+    function uploadVectorFile(file, name, maxzoom) {
+      return new Promise((resolve, reject) => {
+        const xhr = new XMLHttpRequest();
+        uploadXhr = xhr;
+        const t0 = Date.now();
+        let loaded = 0, total = file.size;
+        const show = () => {
+          const pct = total ? (100 * loaded) / total : 0;
+          const secs = (Date.now() - t0) / 1000;
+          const rate = secs > 0 ? loaded / secs : 0;
+          const left = rate > 0 && total > loaded ? ` · ~${fmtSecs(((total - loaded) / rate) * 1000)} left` : "";
+          const done = total && loaded >= total;
+          const text = done ? `upload complete (${fmtBytes(total)}) — the data-platform is checking the file… ${fmtSecs(Date.now() - t0)}`
+            : `Uploading “${file.name}”… ${pct.toFixed(0)}% · ${fmtBytes(loaded)} of ${fmtBytes(total)} · ${fmtBytes(rate)}/s${left} · ${fmtSecs(Date.now() - t0)}`;
+          $("busytext").textContent = text;
+          $("state").textContent = done ? "upload complete" : "uploading…";
+          $("phase").textContent = text;
+          setUploadBar(pct, `${pct.toFixed(0)}%`);
+        };
+        const ticker = setInterval(show, 1000);
+        const end = () => {
+          clearInterval(ticker); uploadXhr = null;
+          $("cancel").textContent = "Cancel job"; $("cancel").style.display = "none";
+        };
+        $("cancel").textContent = "Stop upload"; $("cancel").disabled = false; $("cancel").style.display = "block";
+        xhr.open("POST", `api/vectors/import?name=${encodeURIComponent(name)}&filename=${encodeURIComponent(file.name)}`
+          + `&maxzoom=${encodeURIComponent(maxzoom)}`);
+        xhr.setRequestHeader("Content-Type", "application/octet-stream");
+        xhr.upload.onprogress = (e) => { loaded = e.loaded; if (e.lengthComputable) total = e.total; show(); };
+        xhr.onload = () => {
+          end();
+          let payload = null;
+          try { payload = JSON.parse(xhr.responseText || "null"); } catch (e) { payload = null; }
+          if (xhr.status >= 200 && xhr.status < 300) { resolve(payload); return; }
+          const d = payload && payload.detail;
+          const err = new Error(typeof d === "string" ? d : d ? JSON.stringify(d) : `HTTP ${xhr.status}`);
+          err.status = xhr.status;
+          reject(err);
+        };
+        xhr.onerror = () => { end(); const err = new Error("upload failed: the data-platform is unreachable (connection lost)"); err.network = true; reject(err); };
+        xhr.onabort = () => { end(); const err = new Error("upload stopped"); err.aborted = true; reject(err); };
+        show();
+        xhr.send(file);
+      });
+    }
+    async function startImport() {
+      const f = $("vectorfile").files && $("vectorfile").files[0];
+      if (!f) { setBanner("err", "✗ choose a file to import first"); return; }
+      const prov = providers.find((p) => p.id === "import") || {};
+      if (!prov.available) { setBanner("err", `✗ import is not available: ${prov.reason || "GDAL missing"}`); return; }
+      const ext = (f.name.match(/\.[^.]+$/) || [""])[0].toLowerCase();
+      if (Array.isArray(prov.extensions) && prov.extensions.length && !prov.extensions.includes(ext)) {
+        setBanner("err", `✗ ${ext || "this file type"} is not supported; accepted: ${prov.extensions.join(" ")}`); return;
+      }
+      if (prov.maxBytes && f.size > prov.maxBytes) { setBanner("err", `✗ ${f.name} is ${fmtBytes(f.size)}; the limit is ${fmtBytes(prov.maxBytes)}`); return; }
+      const name = sanitizeName($("name").value).replace(/^-+/, "x").slice(0, 64);
+      $("name").value = name; lastName = name;
+      stopEngineTracking(); engine.name = null; renderPipeline(); stopVectorTracking(); vtrack.name = null;
+      $("service").style.display = "none";
+      $("log").textContent = ""; $("logmeta").textContent = "";
+      setBanner("info", `uploading “${f.name}” as vector set “${name}”…`);
+      $("go").disabled = true;
+      setBusy(true, `Uploading “${f.name}”…`);
+      try {
+        const job = await uploadVectorFile(f, name, +$("maxzoom").value);
+        setUploadBar(null);
+        setBanner("", "");
+        startTracking(job.id, job.name || name, "vector", ACTIVE.has(job.state) ? job : null);
+      } catch (e) {
+        setUploadBar(null);
+        setBusy(false);
+        $("go").disabled = Boolean(goBlocked());
+        $("state").textContent = e.aborted ? "upload stopped" : "not started";
+        $("phase").textContent = "";
+        if (e.aborted) setBanner("warn", "■ upload stopped — nothing was imported", { label: "upload again", run: startImport });
+        else setBanner("err", `✗ import not started: ${e.message}`,
+          e.status === 409 ? { label: "show running job", run: () => attachCurrentJob({ quietIfNone: false }) }
+            : { label: "retry upload", run: startImport });
+      }
+    }
+
     $("go").addEventListener("click", async () => {
       const b = getBBox();
+      if (mode === "vector" && selectedProvider() === "import") { startImport(); return; }
       if (!updateSelection(b)) { setBanner("err", "✗ select a valid area first (Shift+drag on the map or type coordinates)"); return; }
       if (goBlocked()) { setBanner("err", imageryUnavailable); return; }
       const body = {
@@ -1127,6 +1483,14 @@
         name: sanitizeName($("name").value),
         saveArea: true,
       };
+      if (mode === "vector") {
+        delete body.saveArea;
+        body.name = body.name.replace(/^-+/, "x").slice(0, 64);
+        if (body.provider === "borders") {
+          body.levels = [...document.querySelectorAll("input.lvl:checked")].map((el) => +el.value);
+          if (!body.levels.length) { setBanner("err", "✗ tick at least one administrative level"); return; }
+        }
+      }
       if (mode === "imagery" && (providers.find((p) => p.id === body.provider) || {}).kind === "scenes") {
         if ($("datefrom").value) body.dateFrom = $("datefrom").value;
         if ($("dateto").value) body.dateTo = $("dateto").value;
@@ -1135,7 +1499,7 @@
       lastName = body.name;
       $("name").value = body.name;
       setBanner("info", `starting “${body.name}”…`);
-      stopEngineTracking(); engine.name = null; renderPipeline();
+      stopEngineTracking(); engine.name = null; renderPipeline(); stopVectorTracking(); vtrack.name = null;
       $("service").style.display = "none";
       $("go").disabled = true;
       $("state").textContent = "starting…";
@@ -1143,7 +1507,7 @@
       $("log").textContent = ""; $("logmeta").textContent = "";
       $("busy").classList.add("on"); $("busytext").textContent = `starting “${body.name}”…`;
       try {
-        const job = await api(mode === "imagery" ? "api/imagery/jobs" : "api/jobs", {
+        const job = await api(mode === "imagery" ? "api/imagery/jobs" : mode === "vector" ? "api/vectors/jobs" : "api/jobs", {
           method: "POST",
           headers: { "Content-Type": "application/json" },
           body: JSON.stringify(body),
@@ -1169,7 +1533,7 @@
       const initTicker = setInterval(tick, 1000);
       setBBox([6.6, 45.6, 7.2, 46.0]); drawRect(getBBox());
       try {
-        await Promise.all([loadProviders("elevation"), loadProviders("imagery"), loadAreas()]);
+        await Promise.all([loadProviders("elevation"), loadProviders("imagery"), loadProviders("vector"), loadAreas()]);
       } finally {
         clearInterval(initTicker);
         setBusy(false);

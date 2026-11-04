@@ -26,7 +26,7 @@ from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, JSONResponse, Response
 from pydantic import BaseModel, Field
 
-from . import build_api, fetch_api, imagery_api, library_api, settings_api, vector_api, vector_serve
+from . import build_api, fetch_api, imagery_api, library_api, settings_api, vector_api, vector_build, vector_serve
 from .catalog import catalog_items, delete_item, find_item, ingest_file, item_path, load_catalog
 from .config import ROLE, TILE_ROOT
 from .terrain import TerrainSource
@@ -86,7 +86,13 @@ async def _engine_lifespan(_app: FastAPI) -> AsyncIterator[None]:
     conversion.start_watch()     # GIS_CONVERSION_WATCH_S=0 disables it
     from . import cleanup
     cleanup.purge_async()        # finish deletes a restart cut short
+    # vector sets: own one-at-a-time build queue (independent of the DEM
+    # build lock); downloaded sets without a build of their current source
+    # are queued at start-up and periodically, like autobuild.
+    vector_build.start(delay=float(os.environ.get("GIS_AUTOBUILD_DELAY_S", "5")), pickup=autobuild.enabled())
+    vector_build.start_periodic()
     yield
+    vector_build.shutdown()
     conversion.stop_watch()
     autobuild.stop()
     _shutdown_jobs()
@@ -269,7 +275,8 @@ def services(request: Request) -> dict[str, Any]:
     return {"services": result}
 
 
-# ArcGIS REST service directory: elevation ImageServers + imagery MapServers,
+# ArcGIS REST service directory: elevation ImageServers + imagery MapServers
+# + vector sets (VectorTileServer),
 # so ArcGIS Pro ("Add ArcGIS Server") / any ArcGIS client can browse them.
 @serve.get("/arcgis/rest/info")
 def arcgis_rest_info() -> dict[str, Any]:
@@ -286,6 +293,7 @@ def arcgis_rest_services() -> JSONResponse:
     found += [{"name": meta["name"], "type": "MapServer"}
               for meta in sorted(imagery_api.imagery.list_sets(), key=lambda m: str(m.get("name")))
               if meta.get("name")]
+    found += vector_serve.directory_entries()
     response = JSONResponse({"currentVersion": 11.5, "folders": [], "services": found})
     response.headers["Cache-Control"] = "no-store"
     return response
@@ -539,11 +547,12 @@ def create_app(role: str = ROLE) -> FastAPI:
         application.include_router(fetch_api.areas_router)
         application.include_router(imagery_api.serve_router)
         application.include_router(vector_serve.router)
+        application.include_router(vector_build.router)   # internal (nginx :5000 -> 403)
         application.include_router(common)
         service = "gis-engine"
         # public (port 5000) entry points only; the build/control API is internal
         links = {"terrain": "/tiles/terrain.json", "services": "/api/services", "catalog": "/api/catalog",
-                 "tilesStatus": "/api/tiles/status"}
+                 "tilesStatus": "/api/tiles/status", "vectors": "/api/vectors"}
     else:
         raise ValueError(f"unknown role {role!r}")
     application.add_middleware(

@@ -12,8 +12,11 @@
   },
   "dependencies": {
     "@arcgis/core": "^4.34.8",
+    "@mapbox/mapbox-gl-rtl-text": "^1.0.0",
+    "@mapbox/vector-tile": "^3.0.0",
     "cesium": "^1.135.0",
-    "maplibre-gl": "^5.7.0"
+    "maplibre-gl": "^5.7.0",
+    "pbf": "^5.1.2"
   },
   "devDependencies": {
     "vite": "^7.0.0"

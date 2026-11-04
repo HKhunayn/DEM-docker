@@ -8,10 +8,18 @@ import {
   imageryMapServer,
   imagerySets,
   imageryTemplate,
+  cleanVectorSelection,
+  defaultLabelLang,
   itemBounds,
   mergeItems,
   resolveApiUrl,
   tileUrls,
+  vectorArcgisStyleUrl,
+  vectorArcgisUrl,
+  vectorRoles,
+  vectorSets,
+  vectorStyleUrl,
+  vectorTileTemplate,
 } from "./platformApi.js";
 
 test("catalogItems accepts the platform catalog and GeoJSON item shapes", () => {
@@ -88,6 +96,7 @@ const OK_PAYLOADS = {
   "/api/services": {services: [{name: "s", url: "/arcgis/rest/services/s/ImageServer"}]},
   "/tiles/terrain.json": {tiles: ["/tiles/terrain/{z}/{x}/{y}.png"]},
   "/api/imagery": {sets: [{name: "w", tiles: ["/t/{z}/{x}/{y}"]}]},
+  "/api/vectors": {sets: [{name: "b", kind: "borders", style: "/tiles/vector-sets/b/style.json"}, {name: "broken", kind: "borders"}]},
 };
 
 function fakeFetch(overrides = {}) {
@@ -106,7 +115,8 @@ function fakeFetch(overrides = {}) {
 test("loadState returns every part and no warnings when all succeed", async () => {
   const {impl, calls} = fakeFetch();
   const state = await new PlatformApi("http://p.test", impl).loadState();
-  assert.equal(calls.length, 5);
+  assert.equal(calls.length, 6);
+  assert.deepEqual(state.vectors.map((set) => set.name), ["b"], "unusable vector sets are dropped");
   assert.ok(calls.every((call) => call.init.signal), "every request carries an abort signal");
   assert.deepEqual(state.warnings, []);
   assert.equal(state.items.length, 2);
@@ -174,4 +184,76 @@ test("imageryMapServer resolves the set's ArcGIS MapServer URL", () => {
   assert.equal(imageryMapServer({arcgis: "/arcgis/rest/services/a/MapServer"}, "http://v:3100/"),
     "http://v:3100/arcgis/rest/services/a/MapServer");
   assert.equal(imageryMapServer({name: "old"}, "http://h:5000"), null);
+});
+
+// ---- vector sets ------------------------------------------------------------
+
+const VSETS = [
+  {name: "osm", kind: "basemap", style: "http://e:5000/tiles/vector-sets/osm/style.json", arcgis: "http://e:5000/arcgis/rest/services/osm/VectorTileServer", tilejson: "http://e:5000/tiles/vector-sets/osm.json"},
+  {name: "sau_borders", kind: "borders", style: "/tiles/vector-sets/sau_borders/style.json", arcgis: "/arcgis/rest/services/sau_borders/VectorTileServer"},
+  {name: "mine", kind: "import", style: "/tiles/vector-sets/mine/style.json"},
+];
+
+test("vectorSets keeps built sets of known kinds with a style URL", () => {
+  const payload = {sets: [...VSETS, {name: "x", kind: "raster", style: "/s"}, {kind: "borders", style: "/s"}, {name: "y", kind: "import"}]};
+  assert.deepEqual(vectorSets(payload).map((set) => set.name), ["osm", "sau_borders", "mine"]);
+  assert.deepEqual(vectorSets(null), []);
+  const {basemaps, overlays} = vectorRoles(VSETS);
+  assert.deepEqual(basemaps.map((set) => set.name), ["osm"]);
+  assert.deepEqual(overlays.map((set) => set.name), ["sau_borders", "mine"]);
+});
+
+test("vectorStyleUrl adds lang + flavor, resolving relative URLs", () => {
+  assert.equal(vectorStyleUrl(VSETS[0], "http://v:3100", {lang: "ar"}), "http://e:5000/tiles/vector-sets/osm/style.json?lang=ar&flavor=light");
+  assert.equal(vectorStyleUrl(VSETS[1], "http://v:3100/", {lang: "en", flavor: "dark"}),
+    "http://v:3100/tiles/vector-sets/sau_borders/style.json?lang=en&flavor=dark");
+  assert.equal(vectorStyleUrl({style: "/s.json?lang=en&x=1"}, "http://v", {lang: "ar"}), "http://v/s.json?lang=ar&x=1&flavor=light", "replaces lang");
+  assert.equal(vectorStyleUrl({style: "/s.json"}, "http://v", {lang: "fr", flavor: "neon"}), "http://v/s.json?lang=en&flavor=light", "unknown values -> defaults");
+  assert.equal(vectorStyleUrl({name: "none"}, "http://v"), null);
+});
+
+test("vectorArcgisUrl and vectorTileTemplate resolve the set's services", () => {
+  assert.equal(vectorArcgisUrl(VSETS[0], "http://v"), VSETS[0].arcgis);
+  assert.equal(vectorArcgisUrl(VSETS[1], "http://v:3100"), "http://v:3100/arcgis/rest/services/sau_borders/VectorTileServer");
+  assert.equal(vectorArcgisUrl(VSETS[2], "http://v"), null);
+  assert.equal(vectorArcgisStyleUrl(VSETS[0], "http://v", {lang: "ar"}),
+    "http://e:5000/arcgis/rest/services/osm/VectorTileServer/resources/styles/root.json?lang=ar&flavor=light");
+  assert.equal(vectorArcgisStyleUrl({arcgis: "/arcgis/rest/services/b/VectorTileServer/"}, "http://v:3100"),
+    "http://v:3100/arcgis/rest/services/b/VectorTileServer/resources/styles/root.json?lang=en&flavor=light");
+  assert.equal(vectorArcgisStyleUrl(VSETS[2], "http://v"), null);
+  assert.equal(vectorTileTemplate(VSETS[0], {tiles: ["http://e:5000/tiles/vector-sets/osm/{z}/{x}/{y}.pbf"]}, "http://v"),
+    "http://e:5000/tiles/vector-sets/osm/{z}/{x}/{y}.pbf");
+  assert.equal(vectorTileTemplate(VSETS[1], null, "http://v:3100"), "http://v:3100/tiles/vector-sets/sau_borders/{z}/{x}/{y}.pbf", "contract path fallback");
+});
+
+test("defaultLabelLang and cleanVectorSelection", () => {
+  assert.equal(defaultLabelLang("ar-SA"), "ar");
+  assert.equal(defaultLabelLang("ar"), "ar");
+  assert.equal(defaultLabelLang("arn"), "en", "not a prefix of another language code");
+  assert.equal(defaultLabelLang("en-US"), "en");
+  assert.equal(defaultLabelLang(undefined), "en");
+  assert.deepEqual(cleanVectorSelection(null, VSETS, "ar-SA"), {basemap: "", overlays: [], lang: "ar"});
+  assert.deepEqual(cleanVectorSelection({basemap: "osm", overlays: ["mine", "gone", "osm"], lang: "en"}, VSETS, "ar"),
+    {basemap: "osm", overlays: ["mine"], lang: "en"}, "unknown sets and basemaps-as-overlays are dropped");
+  assert.deepEqual(cleanVectorSelection({basemap: "sau_borders", lang: "xx"}, VSETS, "en"), {basemap: "", overlays: [], lang: "en"});
+});
+
+test("loadState stays quiet about an engine without /api/vectors (404/403)", async () => {
+  for (const status of [403, 404]) {
+    const {impl} = fakeFetch({"/api/vectors": status});
+    const state = await new PlatformApi("http://p.test", impl).loadState();
+    assert.deepEqual(state.warnings, []);
+    assert.deepEqual(state.vectors, []);
+  }
+  const {impl} = fakeFetch({"/api/vectors": 500});
+  const state = await new PlatformApi("http://p.test", impl).loadState();
+  assert.deepEqual(state.warnings.map((warning) => warning.part), ["vectors"]);
+});
+
+test("vectorStyle fetches the style for the requested language", async () => {
+  const seen = [];
+  const api = new PlatformApi("http://p.test", async (url) => { seen.push(url); return {ok: true, status: 200, json: async () => ({version: 8})}; });
+  assert.deepEqual(await api.vectorStyle(VSETS[1], {lang: "ar"}), {version: 8});
+  assert.equal(seen[0], "http://p.test/tiles/vector-sets/sau_borders/style.json?lang=ar&flavor=light");
+  await assert.rejects(api.vectorStyle({name: "x"}), /has no style URL/);
 });

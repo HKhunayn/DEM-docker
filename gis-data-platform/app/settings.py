@@ -67,6 +67,11 @@ _SPECS: list[dict[str, Any]] = [
          step=0.5, unit="s", applies="next-job", group="build",
          label="Progress line every",
          help="How often a running build reports its progress (live % in the Data library)."),
+    dict(key="vectorBuildMemGB", env="VECTOR_BUILD_MEM_GB", type="float", default=4.0, min=0.5, max=256,
+         step=0.5, unit="GB", applies="next-job", group="build",
+         label="Vector build memory (Java heap)",
+         help="Java heap of a Planetiler vector-tile build (borders / imported files). Large imports "
+              "(millions of features) need more; keep it below the engine container limit."),
     dict(key="jobIdleTimeoutS", env="GIS_JOB_IDLE_TIMEOUT_S", type="int", default=1800, min=60,
          max=86400, step=60, unit="s", applies="live", group="build",
          label="Kill a silent job after",

@@ -923,6 +923,186 @@ def imagery_set_busy(name: str) -> bool:
         )
 
 
+# ---- vector jobs (data-platform, in-process: borders / basemap / import) --------
+# steps: download|convert (vectors.run_provider -> data/vector/<name>/source.*)
+# -> handoff (POST engine /api/vector/jobs; engine down = set stays downloaded
+# and the engine builds it when it starts). See docs/vector-contract.md.
+
+VECTOR_DOWNLOAD_STEPS = ("download", "handoff")
+VECTOR_IMPORT_STEPS = ("convert", "handoff")
+
+
+def start_vector_job(
+    name: str,
+    provider: str,
+    bbox: list[float] | None = None,
+    minzoom: int = 0,
+    maxzoom: int | None = None,
+    levels: list[int] | None = None,
+    source: str | None = None,
+    filename: str | None = None,
+    upload: bool = False,
+) -> dict[str, Any]:
+    """DATA-PLATFORM: download (borders / protomaps) or convert (import) a
+    vector set, then hand it to the engine. Raises ValueError (bad input /
+    tool missing), vectors.NameConflict, JobRunningError."""
+    from . import vectors
+
+    global _CURRENT_ID
+    if not vectors.valid_name(name):
+        raise ValueError("invalid vector set name (letters, digits, _ and -; max 64)")
+    info = vectors.PROVIDERS.get(provider)
+    if info is None:
+        raise ValueError(f"unknown vector provider {provider!r}")
+    available, reason = vectors.provider_status(provider)
+    if not available:
+        raise ValueError(f"{provider} is not available: {reason}")
+    vectors.check_name(name, info["kind"])
+    if maxzoom is None:
+        maxzoom = int(info["defaultMaxzoom"])
+    steps = VECTOR_IMPORT_STEPS if provider == "import" else VECTOR_DOWNLOAD_STEPS
+    options: dict[str, Any] = {}
+    if levels is not None:
+        options["levels"] = sorted({int(v) for v in levels})
+    if source is not None:
+        options.update(source=str(source), filename=filename, upload=bool(upload))
+    with _LOCK:
+        _check_can_start()
+        if vector_set_busy(name, locked=True):
+            raise JobRunningError(f"a job is already writing vector set '{name}'")
+        job = _new_job("vector", name, provider, bbox or [], minzoom, maxzoom, None, steps)
+        job["mode"] = "import" if provider == "import" else "download"
+        job["vectorKind"] = info["kind"]
+        job["options"] = options
+        job["progress"] = None
+        _register(job)
+        _CURRENT_ID = job["id"]
+        thread = threading.Thread(target=_run_vector_job, args=(job["id"],), daemon=True,
+                                  name=f"vector-{job['id'][:8]}")
+        job["_thread"] = thread
+    try:
+        extra = {"levels": options["levels"]} if "levels" in options else {}
+        vectors.begin_set(name, provider, bbox or None, minzoom, maxzoom, **extra)
+    except Exception:
+        with _LOCK:
+            job.update(state="error", error="could not write vector.json", finished=_now(), _finished_t=time.time())
+            if _CURRENT_ID == job["id"]:
+                _CURRENT_ID = None
+        _persist(job)
+        raise
+    with _LOCK:
+        snap = _snapshot(job)
+    _persist(job)
+    thread.start()
+    return snap
+
+
+def _set_progress(job: dict[str, Any], progress: dict[str, Any]) -> None:
+    with _LOCK:
+        job["progress"] = {k: v for k, v in progress.items() if v is not None}
+        job["_last_output"] = time.monotonic()
+
+
+def _run_vector_job(job_id: str) -> None:
+    from . import vectors
+
+    global _CURRENT_ID
+    job = _JOBS[job_id]
+    name = job["name"]
+    outcome, error, warning, result = "error", None, None, None
+    handoff: dict[str, Any] | None = None
+    options = dict(job.get("options") or {})
+    try:
+        _open_log(job)
+        for entry in job["steps"]:
+            if job["_abort"]:
+                break
+            step = entry["name"]
+            with _LOCK:
+                entry["state"] = "running"
+                job["step"] = step
+            _persist(job)
+            if step == "handoff":
+                _append_log(job, f"HANDOFF asking the engine to build vector set '{name}'")
+                handoff = vectors.handoff(name)
+                _append_log(job, f"HANDOFF {handoff['state']}: {handoff['message']}")
+                with _LOCK:
+                    job["handoff"] = handoff
+                    entry.update(state="done", returncode=0)
+                continue
+            result = vectors.run_provider(name, job["provider"], job.get("bbox") or None, job["minzoom"],
+                                          job["maxzoom"], options, lambda line: _append_log(job, line),
+                                          stop=job["_stop"], progress=lambda p: _set_progress(job, p))
+            with _LOCK:
+                entry.update(state="done", returncode=0)
+        outcome = "done"
+        if handoff is not None and handoff.get("state") not in ("started", "queued"):
+            warning = handoff.get("message")
+        meta = vectors.read_meta(name) or {}
+        notes = [w for w in (meta.get("warnings") or []) if w]
+        if notes:
+            warning = "; ".join(notes + ([warning] if warning else []))
+        result = {**(result or {}), "handoff": handoff}
+    except BaseException as exc:  # noqa: BLE001
+        with _LOCK:
+            for entry in job["steps"]:
+                if entry["state"] == "running":
+                    entry.update(state="error", returncode=1)
+        if not isinstance(exc, vectors.Cancelled):
+            error = f"{job.get('step')} step failed ({exc})"
+            _append_log(job, f"FATAL {exc}")
+            if not isinstance(exc, vectors.VectorError):
+                log.exception("vector job %s crashed", job_id)
+    finally:
+        abort = job["_abort"]
+        if abort == "cancelled":
+            outcome, error, warning, result = "cancelled", CANCELLED_MSG, None, None
+        elif abort == "interrupted":
+            outcome, error, warning, result = "interrupted", INTERRUPTED_MSG, None, None
+        if outcome != "done":
+            for entry in job["steps"]:
+                if entry["state"] in ("running", "pending") and abort:
+                    entry["state"] = "cancelled" if abort == "cancelled" else "interrupted"
+            try:
+                vectors.fail_set(name, error or "failed")
+            except Exception:  # noqa: BLE001
+                log.exception("could not record the failure of vector set %s", name)
+        if options.get("upload") and options.get("source"):
+            try:
+                Path(options["source"]).unlink()   # the uploaded file: the set keeps source.gpkg only
+            except OSError:
+                pass
+        with _LOCK:
+            job.update(state=outcome, error=error, warning=warning, result=result, finished=_now(),
+                       _finished_t=time.time())
+            if _CURRENT_ID == job_id:
+                _CURRENT_ID = None
+        job["_stop"].set()
+        _close_log(job)
+        _persist(job)
+
+
+def vector_set_busy(name: str, locked: bool = False) -> bool:
+    """True while a vector job is writing the set `name`."""
+    def check() -> bool:
+        return any(job.get("kind") == "vector" and job.get("name") == name and job.get("state") in ACTIVE_STATES
+                   for job in _JOBS.values())
+    if locked:
+        return check()
+    with _LOCK:
+        return check()
+
+
+def vector_job_for(name: str) -> dict[str, Any] | None:
+    """Snapshot (no log) of the running vector job of `name`, else None."""
+    with _LOCK:
+        for jid in reversed(_ORDER):
+            job = _JOBS[jid]
+            if job.get("kind") == "vector" and job.get("name") == name and job.get("state") in ACTIVE_STATES:
+                return _snapshot(job, include_log=False)
+    return None
+
+
 # ---- cancel / shutdown --------------------------------------------------------
 
 def _abort_job(job: dict[str, Any], reason: str, grace: float) -> None:
@@ -930,8 +1110,8 @@ def _abort_job(job: dict[str, Any], reason: str, grace: float) -> None:
         if job["_abort"] is None:
             job["_abort"] = reason
         proc = job.get("_proc")
-    if job.get("kind") == "imagery":
-        job["_stop"].set()  # download_set polls it; elevation jobs stop via the engine exit
+    if job.get("kind") in ("imagery", "vector"):
+        job["_stop"].set()  # download_set / vectors poll it; elevation jobs stop via the engine exit
     if proc is not None:
         _terminate_group(proc, grace=grace)
 
@@ -1015,12 +1195,13 @@ def delete_job(job_id: str) -> None:
         _forget(job_id)
 
 
-def clear_finished(name: str | None = None) -> int:
-    """Delete every finished job (of area/set `name` when given); running
-    and queued jobs stay. Returns how many were removed."""
+def clear_finished(name: str | None = None, kind: str | None = None) -> int:
+    """Delete every finished job (of area/set `name` and job `kind` when
+    given); running and queued jobs stay. Returns how many were removed."""
     with _LOCK:
         ids = [jid for jid in _ORDER if _JOBS[jid].get("state") not in ACTIVE_STATES
-               and (name is None or _JOBS[jid].get("name") == name)]
+               and (name is None or _JOBS[jid].get("name") == name)
+               and (kind is None or (_JOBS[jid].get("kind") or "elevation") == kind)]
     removed = 0
     for jid in ids:
         try:
@@ -1147,6 +1328,14 @@ def init() -> None:
                                        ("downloading",) if ROLE == "platform" else ("building",))
     except Exception:  # noqa: BLE001
         log.exception("could not reconcile saved areas")
+    try:
+        from . import config, vectors
+        # vector sets a killed download left `downloading` (platform only; skip a
+        # stale module bound to another data root, e.g. during test reloads)
+        if config.ROLE == "platform" and vectors.DATA_ROOT == config.DATA_ROOT:
+            vectors.mark_interrupted(INTERRUPTED_MSG)
+    except Exception:  # noqa: BLE001
+        log.exception("could not reconcile vector sets")
     try:
         orphan_engine_pid()  # drops a stale lock early
     except Exception:  # noqa: BLE001

@@ -146,6 +146,8 @@
     <div id="areas"><div class="empty"><span class="spinner"></span> loading the library…</div></div>
     <h2 class="sec">Imagery sets</h2>
     <div id="imagery"><div class="empty">loading…</div></div>
+    <h2 class="sec">Vector sets</h2>
+    <div id="vectors"><div class="empty"><span class="spinner"></span> loading vector sets…</div></div>
     <div class="secbar"><h2 class="sec">Download jobs (history)</h2>
       <button id="clearjobs" class="linkbtn red" type="button" title="delete every finished job from the history (running jobs are kept)">Clear finished</button></div>
     <div id="jobs"><div class="empty">loading…</div></div>
@@ -264,15 +266,26 @@
       return payload;
     }
     function schedule(ms) { clearTimeout(timer); timer = setTimeout(load, ms); }
+    // vector sets come from their own endpoint (engine build state merged in there)
+    let vdata = null, vfail = "";
+    function vectorBusy(s) {
+      const e = s.engine || {};
+      return Boolean(s.job || s.state === "downloading" || e.queued || e.current || e.state === "queued" || e.state === "building");
+    }
     function wantsFast() {
       return data && (data.busy || data.measuring || data.download || Date.now() < fastUntil
         || (data.trash && data.trash.busy) || (data.jobs || []).some((j) => j.state === "running" || j.state === "queued")
         || (data.imagery || []).some((s) => s.downloading || (s.measured && s.measured.measuring))
+        || (vdata && (vdata.sets || []).some(vectorBusy))
         || (data.areas || []).some((a) => a.conversion && ((a.conversion.arcgis.measured || {}).measuring || (a.conversion.webp.measured || {}).measuring)));
     }
     async function load() {
       try {
-        data = await api("GET", "/api/library");
+        const [lib, vec] = await Promise.allSettled([api("GET", "/api/library"), api("GET", "/api/vectors")]);
+        if (lib.status === "rejected") throw lib.reason;
+        data = lib.value;
+        if (vec.status === "fulfilled") { vdata = vec.value; vfail = ""; }
+        else vfail = (vec.reason && vec.reason.message) || String(vec.reason);
         failures = 0; lastOk = Date.now();
         render();
         schedule(wantsFast() ? 2000 : 15000);
@@ -436,7 +449,7 @@
     }
     async function jobAction(j, action) {
       if (action === "cancel") {
-        const ok = await confirmBox(`Cancel ${j.name}?`, `Stops the ${j.kind === "imagery" ? "imagery" : "DEM"} download of ${j.name}. Files already downloaded are kept.`, "Cancel job", true);
+        const ok = await confirmBox(`Cancel ${j.name}?`, `Stops the ${j.kind === "imagery" ? "imagery" : j.kind === "vector" ? "vector" : "DEM"} ${j.kind === "vector" && j.mode === "import" ? "import" : "download"} of ${j.name}. Files already downloaded are kept.`, "Cancel job", true);
         if (!ok) return;
       }
       actionBusy = j.id; render(); busyBanner(action === "cancel" ? `cancelling ${j.name}…` : `deleting job ${j.name}…`);
@@ -477,7 +490,10 @@
                 disabled: Boolean(actionBusy), onclick: () => jobAction(j, "cancel") })
             : h("button", { className: "linkbtn red", type: "button", text: actionBusy === j.id ? "deleting…" : "Delete",
                 disabled: Boolean(actionBusy), title: "remove this job and its log from the history", onclick: () => jobAction(j, "delete") });
-          const type = j.kind === "imagery" ? "imagery download" : j.mode === "download" ? "DEM download" : `elevation ${j.mode || "build"}`;
+          const type = j.kind === "imagery" ? "imagery download"
+            : j.kind === "vector" ? (j.provider === "import" ? "vector import (file)"
+              : `vector download (${j.provider === "protomaps" ? "OSM basemap" : "borders"})`)
+            : j.mode === "download" ? "DEM download" : `elevation ${j.mode || "build"}`;
           return h("tr", {},
             h("td", { text: j.name || "" }), h("td", { text: type }),
             h("td", {}, active ? h("span", { className: "spinner" }) : null, h("span", { className: `s-${j.state}`, text: ` ${j.state}${active && j.step ? ` (${j.step})` : ""}` })),
@@ -547,9 +563,121 @@
         live ? jobBox(c.job) : null, actions);
     }
 
+    // ---- vector sets ----
+    const VKIND = { borders: "borders", basemap: "OSM basemap", import: "imported file" };
+    function vectorEngineBadge(s) {
+      const e = s.engine;
+      if (s.state === "downloading") return ["b-unknown", "waiting for the download"];
+      if (!e) return s.state === "downloaded" ? ["b-missing", "not built yet"] : ["b-unknown", "—"];
+      if (e.current) return ["b-converting", "building"];
+      if (e.queued || e.state === "queued") return ["b-converting", "queued"];
+      if (e.state === "building") return ["b-converting", "building"];
+      if (e.state === "error") return ["b-missing", "build failed"];
+      if (e.state === "done") return e.upToDate === false ? ["b-stale", "built (older source)"] : ["b-converted", "built"];
+      return ["b-unknown", e.state || "unknown"];
+    }
+    async function doRebuildVector(s) {
+      const ok = await confirmBox(`Rebuild ${s.name}?`,
+        `Hands “${s.name}” to the engine again: it rebuilds all tiles of this ${VKIND[s.kind] || "vector"} set from the downloaded source (${bytes(s.sourceBytes)}). ` +
+        `The current tiles stay online until the new build is swapped in.`, "Rebuild");
+      if (!ok) return;
+      actionBusy = `v:${s.name}`; render(); busyBanner(`handing ${s.name} to the engine…`);
+      try {
+        const r = await api("POST", `/api/vectors/${encodeURIComponent(s.name)}/build`);
+        setBanner(r.state === "engine-offline" ? "warn" : "ok", `${s.name}: ${r.message || r.state}`);
+        fastUntil = Date.now() + 20000;
+      } catch (e) { setBanner("err", `${s.name}: rebuild not started — ${e.message || e}`); }
+      finally { actionBusy = ""; load(); }
+    }
+    async function doDeleteVector(s) {
+      const e = s.engine || {};
+      const ok = await confirmBox(`Delete vector set ${s.name}?`,
+        `This permanently deletes:\n• the source data (${s.source || "source"}, ${bytes(s.sourceBytes)})\n` +
+        `• the engine's tiles${e.tiles != null ? `: ${num(e.tiles)} tiles, ${bytes(e.bytes)}` : ""}\n• its job history\n\n` +
+        `Viewers stop showing it. The files disappear at once; the disk space is freed in the background. This cannot be undone.`,
+        "Delete", true);
+      if (!ok) return;
+      actionBusy = `v:${s.name}`; render(); busyBanner(`deleting vector set ${s.name}…`);
+      try { const r = await api("DELETE", `/api/vectors/${encodeURIComponent(s.name)}`); setBanner("ok", r.message || `${s.name} deleted`); fastUntil = Date.now() + 20000; }
+      catch (err) { setBanner("err", `${s.name}: not deleted — ${err.message || err}`); }
+      finally { actionBusy = ""; load(); }
+    }
+    function vectorCard(s) {
+      const e = s.engine || null, job = s.job, busyHere = actionBusy === `v:${s.name}`;
+      const layers = Array.isArray(s.layers) ? s.layers : [];
+      const srcText = s.state === "downloading" ? "downloading…"
+        : `${s.source || "no source"} · ${bytes(s.sourceBytes)}` +
+          (layers.length ? ` · ${layers.map((l) => `${l.id}: ${num(l.features)} ${l.geometry || ""}`).join(" · ")}` : "") +
+          (s.build && s.build.date ? ` · Protomaps build ${s.build.date}` : "") +
+          (s.originalFile ? ` · from ${s.originalFile}` : "");
+      const srcBadge = s.state === "downloaded" ? ["b-converted", "downloaded"] : s.state === "downloading" ? ["b-converting", "downloading"]
+        : ["b-missing", s.state || "unknown"];
+      const head = h("div", { className: "head" }, h("span", { className: "name", text: s.name }),
+        h("span", { className: "tag", text: VKIND[s.kind] || s.kind || "vector" }),
+        h("span", { className: "meta", text: `${s.label || s.provider || ""} · bbox ${(s.bbox || []).map((v) => Number(v).toFixed(3)).join(", ")} · z${s.minzoom ?? 0}–${s.maxzoom ?? "?"}` }));
+      const srcRow = h("div", { className: "row" }, h("span", { className: "lbl", text: "Source data" }),
+        h("span", { className: `badge ${srcBadge[0]}`, text: srcBadge[1] }), h("span", { text: srcText }));
+      const out = [];
+      if (s.error) out.push(h("div", { className: "why", style: "color:#991b1b", text: s.error }));
+      if (job) {
+        const p = job.progress || {};
+        const pct = p.percent != null ? `${pctText(p.percent)}%` : "";
+        out.push(h("div", { className: "job", role: "status" },
+          h("span", { className: "spinner" }), ` ${job.mode === "import" ? "importing" : "downloading"} — step ${job.step}` +
+          `${p.phase ? ` · ${p.phase}` : ""}${pct ? ` · ${pct}` : ""}${p.bytes != null ? ` · ${bytes(p.bytes)}` : ""} · ${secs(job.elapsed)} elapsed`));
+      }
+      const [cls, txt] = vectorEngineBadge(s);
+      const live = e && (e.current || e.state === "building");
+      const pct = e && e.current && e.current.percent != null ? e.current.percent : e && e.state === "done" ? 100 : null;
+      const eng = h("div", { className: "out" },
+        h("h3", {}, "Engine tiles (MapLibre / Cesium / ArcGIS)", h("span", { className: `badge ${cls}`, text: txt })),
+        e && (live || e.state === "done") ? bar(e.state === "done" ? "converted" : "partial", pct, live) : null,
+        e && e.current ? h("div", { className: "kv", text: `step ${e.current.step || "?"} · ${secs(e.current.elapsed)} elapsed${(e.current.log || []).length ? ` · ${e.current.log[e.current.log.length - 1]}` : ""}` }) : null,
+        e && e.queued && !e.current ? h("div", { className: "kv", text: `waiting in the engine queue${e.position ? ` (position ${e.position})` : ""}` }) : null,
+        e && e.tiles != null ? h("div", { className: "kv" }, h("b", { text: "tiles " }), `${num(e.tiles)} · ${bytes(e.bytes)}` +
+          (e.maxTileBytes != null ? ` · largest tile ${bytes(e.maxTileBytes)}` : "") + (e.tool ? ` · ${e.tool}` : "") +
+          (e.finished ? ` · built ${String(e.finished).replace("T", " ").replace(/\..*$/, "").replace("Z", "")}` : "")) : null,
+        e && e.warning ? h("div", { className: "why", style: "color:#92400e", text: `⚠ ${e.warning}` }) : null,
+        e && e.error ? h("div", { className: "why", style: "color:#991b1b", text: e.error }) : null,
+        e && e.live === false ? h("div", { className: "why", text: "engine not running — last known build state" }) : null,
+        !e && s.state === "downloaded" ? h("div", { className: "why", text: vdata && vdata.engine && vdata.engine.running
+          ? "not built yet — use Rebuild to hand it to the engine" : "the engine builds it when it starts" }) : null);
+      const urls = h("div", { className: "out" }, h("h3", {}, "URLs for apps", e && e.state === "done" ? null : h("span", { className: "badge b-unknown", text: "work after the build" })),
+        h("div", { className: "kv", text: "TileJSON (MapLibre source)" }), urlRow(s.urls.tilejson),
+        h("div", { className: "kv", text: "MapLibre style" }), urlRow(s.urls.style),
+        h("div", { className: "kv", text: "ArcGIS VectorTileServer" }), urlRow(s.urls.arcgis));
+      const busy = vectorBusy(s);
+      const actions = h("div", { className: "actions" },
+        h("button", { className: "secondary", type: "button", text: busyHere ? "working…" : "Rebuild",
+          disabled: Boolean(actionBusy) || s.state !== "downloaded" || Boolean(job) || Boolean(e && (e.current || e.queued)),
+          title: s.state !== "downloaded" ? "no complete source data — download it again" : "hand it to the engine again (rebuild all tiles)",
+          onclick: () => doRebuildVector(s) }),
+        h("button", { className: "danger", type: "button", text: busyHere ? "deleting…" : "Delete…",
+          disabled: Boolean(actionBusy) || Boolean(job), title: job ? "downloading — cancel that job first" : "delete source data and tiles",
+          onclick: () => doDeleteVector(s) }));
+      return h("div", { className: `card ${busy ? "active" : ""} ${busyHere ? "deleting" : ""}` }, head, srcRow, ...out,
+        h("div", { className: "outs" }, eng, urls), actions);
+    }
+    function renderVectors() {
+      const box = $("vectors");
+      if (vfail && !vdata) {
+        box.replaceChildren(h("div", { className: "empty", style: "color:#991b1b" }, `could not load the vector sets: ${vfail} — retrying…`));
+        return;
+      }
+      if (!vdata) return;
+      const sets = vdata.sets || [];
+      const note = vfail ? h("div", { className: "why", style: "color:#92400e", text: `⚠ vector sets not refreshed: ${vfail} (showing the last known state)` }) : null;
+      if (!sets.length) {
+        box.replaceChildren(h("div", { className: "empty" }, "No vector sets — ", h("a", { href: "/fetch/", text: "download borders, an OSM basemap or import a file" }), " (Vectors tab)."), note || "");
+        return;
+      }
+      box.replaceChildren(...(note ? [note] : []), ...sets.map(vectorCard));
+    }
+
     function render() {
       if (!data) return;
       renderEngine();
+      renderVectors();
       const areas = data.areas || [];
       $("areas").replaceChildren(...(areas.length ? areas.map(areaCard)
         : [h("div", { className: "empty" }, "No saved elevation areas yet — ", h("a", { href: "/fetch/", text: "download one" }), ".")]));
