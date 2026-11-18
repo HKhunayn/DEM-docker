@@ -110,6 +110,41 @@ after each job, when manifests change, every 10 s while an area converts;
 proxied by the data-platform as `GET /api/library`,
 `POST /api/library/{name}/convert|download`.
 
+### Elevation colour layer (`/relief/`)
+
+Bakes a downloaded elevation area into a ready-to-use **imagery set** with a
+fixed colour ramp: 0 m blue → cyan → green → yellow → orange → **1500 m and
+above red**. No-data and everything outside the area are transparent. The
+result is a normal imagery set (`data/imagery/<name>/{z}/{x}/{y}.webp` +
+`imagery.json`), so it is served by nginx as static XYZ tiles, TileJSON and an
+ArcGIS tiled MapServer (the same files), and it appears in the viewers and the
+Data library like any other imagery.
+
+- **Page:** `http://127.0.0.1:5100/relief/`. Pick the source area, max zoom and
+  name; the page shows the tile/disk estimate, then a progress bar (stage,
+  tiles done/total, speed, time remaining), **Stop**, **Resume** and, when the
+  bake is done, copy-ready links:
+  - `http://<server-ip>:5000/tiles/imagery-sets/<name>/{z}/{x}/{y}`
+  - `http://<server-ip>:5000/tiles/imagery-sets/<name>.json`
+  - `http://<server-ip>:5000/arcgis/rest/services/<name>/MapServer`
+- **Large bakes (production):** the bake runs as its own process
+  (`python -m app.relief build <name>`) with a process pool, so a
+  country-sized area can run for hours without slowing the web pages. It does
+  not take the download slot. Each process holds one 8x8-tile block (~250 MB).
+  Set *Settings → Elevation colour layer: bake processes* (`GIS_RELIEF_WORKERS`,
+  default 2) together with the data-platform memory limit (`GIS_DATA_MEM_LIMIT`,
+  default 2g). Starting is refused when free disk is below the estimate + 20 %.
+- **Stop / Resume:** Stop terminates the bake and keeps every finished block.
+  Resume (also after a container restart) skips the finished blocks and
+  overview levels listed in `.blocks-done`, and continues from there.
+- **API:** `GET /api/relief/info`, `GET /api/relief/estimate?area=&maxzoom=`,
+  `GET /api/relief/sets[/{name}]`, `POST /api/relief/jobs {name, area, maxzoom}`
+  (the same call with only `name` resumes), `POST /api/relief/sets/{name}/stop`,
+  `DELETE /api/relief/sets/{name}`.
+- **Links:** they use `ENGINE_PUBLIC_URL` when it is set, otherwise the page's
+  host with `ENGINE_PUBLIC_PORT`. Set `ENGINE_PUBLIC_URL` on production when
+  clients reach the engine under another name.
+
 ### Hand-off: download -> build
 
 1. The fetch page starts a **download job** on the data-platform

@@ -1,0 +1,325 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <title>GIS data platform — elevation colour layer</title>
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <style>
+    * { box-sizing: border-box; }
+    html, body { margin: 0; font: 13px/1.5 system-ui, sans-serif; color: #1a1a1a; background: #f3f5f8; }
+    nav { display: flex; gap: 4px; align-items: center; padding: 10px 24px; background: #fff;
+          border-bottom: 1px solid #d5d9de; position: sticky; top: 0; z-index: 10; flex-wrap: wrap; }
+    nav b { margin-right: 14px; font-size: 14px; }
+    nav a { padding: 5px 10px; border-radius: 6px; color: #374151; text-decoration: none; font-size: 14px; }
+    nav a:hover { background: #eff6ff; color: #1d4ed8; }
+    nav a.on { background: #eff6ff; color: #1d4ed8; font-weight: 600; }
+    main { max-width: 1080px; margin: 0 auto; padding: 20px 24px 60px; }
+    h1 { font-size: 20px; margin: 0 0 2px; }
+    h2 { font-size: 15px; margin: 0 0 10px; }
+    .sub { color: #6b7280; margin: 0 0 14px; }
+    .card { background: #fff; border: 1px solid #d5d9de; border-radius: 12px; padding: 14px 16px; margin-bottom: 14px; }
+    #banner { margin: 0 0 12px; padding: 10px 12px; border-radius: 8px; display: none; white-space: pre-line; }
+    #banner.ok { display: block; background: #dcfce7; color: #166534; }
+    #banner.err { display: block; background: #fee2e2; color: #991b1b; }
+    .form { display: grid; grid-template-columns: 1.4fr .8fr 1.2fr auto; gap: 10px 12px; align-items: end; }
+    label { display: block; font-weight: 600; font-size: 12px; color: #374151; margin-bottom: 3px; }
+    select, input[type=text] { width: 100%; padding: 7px 8px; border: 1px solid #d5d9de; border-radius: 6px; font: inherit; background: #fff; }
+    select:focus, input:focus { outline: 2px solid #93c5fd; border-color: #60a5fa; }
+    button { font: inherit; cursor: pointer; border-radius: 8px; }
+    .primary { padding: 8px 18px; font-weight: 700; color: #fff; background: #2563eb; border: 0; }
+    .primary:hover { background: #1d4ed8; }
+    .primary:disabled { background: #93c5fd; cursor: not-allowed; }
+    .btn { padding: 5px 12px; background: #fff; border: 1px solid #d5d9de; color: #374151; font-weight: 600; }
+    .btn:hover { border-color: #93c5fd; color: #1d4ed8; }
+    .btn.stop { color: #b91c1c; border-color: #fecaca; } .btn.stop:hover { background: #fef2f2; }
+    .btn.go { color: #fff; background: #16a34a; border-color: #16a34a; } .btn.go:hover { background: #15803d; }
+    .btn.del { color: #6b7280; }
+    .btn:disabled { opacity: .5; cursor: not-allowed; }
+    .estimate { margin-top: 10px; padding: 8px 10px; border-radius: 8px; background: #eff6ff; color: #1e3a8a; font-size: 12px; }
+    .estimate.bad { background: #fef3c7; color: #92400e; }
+    .legend { margin-top: 12px; }
+    .ramp { height: 14px; border-radius: 7px; border: 1px solid #d5d9de; }
+    .ticks { display: flex; justify-content: space-between; font-size: 11px; color: #6b7280; margin-top: 2px; }
+    .set { border-top: 1px solid #eef0f3; padding: 12px 0; }
+    .set:first-child { border-top: 0; padding-top: 0; }
+    .head { display: flex; gap: 10px; align-items: center; flex-wrap: wrap; }
+    .head .name { font-weight: 700; font-size: 14px; }
+    .head .dim { flex: 1; }
+    .dim { color: #6b7280; font-size: 12px; }
+    .pill { display: inline-block; padding: 1px 9px; border-radius: 10px; font-size: 11px; font-weight: 700; }
+    .p-building { background: #dbeafe; color: #1d4ed8; } .p-done { background: #dcfce7; color: #166534; }
+    .p-stopped, .p-queued { background: #fef3c7; color: #92400e; } .p-error { background: #fee2e2; color: #991b1b; }
+    .bar { position: relative; height: 20px; border-radius: 10px; background: #e5e7eb; overflow: hidden; margin: 8px 0 4px; }
+    .bar > i { position: absolute; inset: 0 auto 0 0; background: #3b82f6; transition: width .8s; }
+    .bar.done > i { background: #22c55e; } .bar.stopped > i { background: #f59e0b; } .bar.error > i { background: #ef4444; }
+    .bar.building > i { background-image: linear-gradient(45deg, rgba(255,255,255,.18) 25%, transparent 25%, transparent 50%,
+                         rgba(255,255,255,.18) 50%, rgba(255,255,255,.18) 75%, transparent 75%);
+                         background-size: 24px 24px; animation: move 1s linear infinite; }
+    @keyframes move { to { background-position: 24px 0; } }
+    .bar > span { position: absolute; inset: 0; text-align: center; font-size: 12px; font-weight: 700; line-height: 20px; }
+    .stats { display: flex; gap: 16px; flex-wrap: wrap; font-size: 12px; color: #374151; }
+    .stats b { font-weight: 600; }
+    .actions { display: flex; gap: 6px; }
+    .err { color: #b91c1c; font-size: 12px; margin-top: 4px; }
+    .links { margin-top: 10px; display: grid; gap: 6px; }
+    .link { display: grid; grid-template-columns: 130px 1fr auto; gap: 8px; align-items: center; }
+    .link span { font-weight: 600; font-size: 12px; }
+    .link input { width: 100%; padding: 6px 8px; border: 1px solid #d5d9de; border-radius: 6px; background: #f9fafb;
+                  font: 12px ui-monospace, Consolas, monospace; }
+    .link .btn.copied { color: #166534; border-color: #86efac; }
+    pre.log { margin: 8px 0 0; max-height: 140px; overflow: auto; background: #111827; color: #d1d5db; padding: 8px 10px;
+              border-radius: 8px; font-size: 11px; white-space: pre-wrap; }
+    details summary { cursor: pointer; color: #6b7280; font-size: 12px; margin-top: 6px; }
+    .empty { color: #6b7280; }
+    @media (max-width: 760px) { .form { grid-template-columns: 1fr; } .link { grid-template-columns: 1fr; } }
+  </style>
+</head>
+<body>
+  <nav>
+    <b>GIS data platform</b>
+    <a href="/">Home</a>
+    <a href="/fetch/">Download data</a>
+    <a href="/library/">Data library</a>
+    <a href="/relief/" class="on">Elevation colour</a>
+    <a href="/settings/">Settings</a>
+  </nav>
+  <main>
+    <h1>Elevation colour layer</h1>
+    <p class="sub">Bakes a downloaded elevation area into ready-to-use imagery tiles: 0 m blue → 1500 m and above red.
+      The result is served like any imagery set: XYZ tiles, TileJSON and ArcGIS MapServer.</p>
+    <div id="banner" role="status"></div>
+
+    <section class="card">
+      <h2>New layer</h2>
+      <div class="form">
+        <div><label for="area">Source elevation area</label><select id="area"></select></div>
+        <div><label for="maxzoom">Max zoom</label><select id="maxzoom"></select></div>
+        <div><label for="name">Layer name</label><input id="name" type="text" maxlength="64" pattern="[A-Za-z0-9_-]+" /></div>
+        <div><button class="primary" id="build">Build</button></div>
+      </div>
+      <div class="estimate" id="estimate">Pick an area…</div>
+      <div class="legend">
+        <div class="ramp" id="ramp"></div>
+        <div class="ticks" id="ticks"></div>
+      </div>
+    </section>
+
+    <section class="card">
+      <h2>Layers</h2>
+      <div id="sets"><div class="empty">loading…</div></div>
+    </section>
+  </main>
+  <script>
+    const $ = (id) => document.getElementById(id);
+    let info = null, nameTouched = false, timer = null;
+
+    function banner(text, kind = "err") {
+      const b = $("banner");
+      b.className = text ? kind : "";
+      b.textContent = text || "";
+      if (text && kind === "ok") setTimeout(() => { if (b.textContent === text) banner(""); }, 6000);
+    }
+    function fmtBytes(n) {
+      n = Number(n) || 0;
+      if (n >= 1e12) return (n / 1e12).toFixed(2) + " TB";
+      if (n >= 1e9) return (n / 1e9).toFixed(2) + " GB";
+      if (n >= 1e6) return (n / 1e6).toFixed(1) + " MB";
+      return (n / 1e3).toFixed(0) + " kB";
+    }
+    function fmtNum(n) { return (Number(n) || 0).toLocaleString("en-US"); }
+    function fmtDur(s) {
+      if (s == null || !isFinite(s)) return "—";
+      s = Math.max(0, Math.round(s));
+      const d = Math.floor(s / 86400), h = Math.floor(s % 86400 / 3600), m = Math.floor(s % 3600 / 60);
+      if (d) return `${d}d ${h}h`;
+      if (h) return `${h}h ${String(m).padStart(2, "0")}m`;
+      return m ? `${m}m ${String(s % 60).padStart(2, "0")}s` : `${s}s`;
+    }
+    async function api(path, opts = {}) {
+      const r = await fetch(path, { cache: "no-store", headers: { "Content-Type": "application/json" }, ...opts });
+      let data = null;
+      try { data = await r.json(); } catch { /* empty */ }
+      if (!r.ok) {
+        const d = data && data.detail;
+        throw new Error(typeof d === "string" ? d : d ? JSON.stringify(d) : `HTTP ${r.status}`);
+      }
+      return data;
+    }
+    function el(tag, attrs = {}, ...kids) {
+      const e = document.createElement(tag);
+      for (const [k, v] of Object.entries(attrs)) {
+        if (k === "class") e.className = v; else if (k === "text") e.textContent = v;
+        else if (k.startsWith("on")) e.addEventListener(k.slice(2), v); else e.setAttribute(k, v);
+      }
+      e.append(...kids.filter((k) => k != null));
+      return e;
+    }
+
+    // ---- new layer form ----
+    async function loadInfo() {
+      info = await api("/api/relief/info");
+      const stops = info.ramp.map(([h, c]) => `${c} ${100 * (h - info.range[0]) / (info.range[1] - info.range[0])}%`);
+      $("ramp").style.background = `linear-gradient(to right, ${stops.join(", ")})`;
+      $("ticks").replaceChildren(...info.ramp.map(([h], i) =>
+        el("span", { text: i === info.ramp.length - 1 ? `≥ ${h} m` : `${h} m` })));
+      const sel = $("area");
+      sel.replaceChildren(...(info.areas.length ? info.areas.map((a) =>
+        el("option", { value: a.name, text: `${a.name} — ${a.demFiles} DEM file(s)` })) :
+        [el("option", { value: "", text: "no downloaded elevation area yet" })]));
+      $("build").disabled = !info.areas.length;
+      onArea();
+    }
+    function onArea() {
+      const a = info && info.areas.find((x) => x.name === $("area").value);
+      const zs = $("maxzoom");
+      const prev = Number(zs.value);
+      zs.replaceChildren(...Array.from({ length: info.maxZoomLimit - 5 }, (_, i) => i + 6).map((z) =>
+        el("option", { value: z, text: `z${z}${a && z === a.defaultMaxzoom ? " (same as terrain)" : ""}` })));
+      zs.value = String(a ? a.defaultMaxzoom : (prev || 12));
+      if (!nameTouched && a) $("name").value = `relief-${a.name}`.replace(/[^A-Za-z0-9_-]/g, "_").slice(0, 64);
+      estimate();
+    }
+    let estSeq = 0;
+    async function estimate() {
+      const area = $("area").value, z = $("maxzoom").value, box = $("estimate");
+      if (!area) { box.textContent = "Download an elevation area first (Download data)."; return; }
+      const seq = ++estSeq;
+      box.className = "estimate";
+      box.textContent = "estimating…";
+      try {
+        const e = await api(`/api/relief/estimate?area=${encodeURIComponent(area)}&maxzoom=${z}`);
+        if (seq !== estSeq) return;
+        box.className = "estimate" + (e.enoughDisk ? "" : " bad");
+        box.textContent = `≈ ${fmtNum(e.tiles)} tiles (z0–z${z}, ${fmtNum(e.blocks)} blocks), about ${fmtBytes(e.bytes)} on disk` +
+          ` · ${fmtBytes(e.diskFree)} free · ${info.workers} bake process(es) (Settings)` +
+          (e.enoughDisk ? "" : " — NOT ENOUGH DISK");
+      } catch (err) {
+        if (seq === estSeq) { box.className = "estimate bad"; box.textContent = String(err.message || err); }
+      }
+    }
+    async function build() {
+      const name = $("name").value.trim();
+      if (!/^[A-Za-z0-9_-]{1,64}$/.test(name)) { banner("Layer name: letters, digits, _ and - only."); return; }
+      $("build").disabled = true;
+      try {
+        await api("/api/relief/jobs", { method: "POST", body: JSON.stringify({
+          name, area: $("area").value, maxzoom: Number($("maxzoom").value) }) });
+        banner(`Building '${name}'…`, "ok");
+        nameTouched = false;
+      } catch (err) { banner(String(err.message || err)); }
+      $("build").disabled = false;
+      refresh();
+    }
+
+    // ---- layers list ----
+    async function resume(name) {
+      try { await api("/api/relief/jobs", { method: "POST", body: JSON.stringify({ name }) }); banner(`Resumed '${name}'.`, "ok"); }
+      catch (err) { banner(String(err.message || err)); }
+      refresh();
+    }
+    async function stop(name, btn) {
+      btn.disabled = true; btn.textContent = "Stopping…";
+      try { await api(`/api/relief/sets/${encodeURIComponent(name)}/stop`, { method: "POST" }); banner(`Stopped '${name}'. Resume continues from here.`, "ok"); }
+      catch (err) { banner(String(err.message || err)); }
+      refresh();
+    }
+    async function del(name) {
+      if (!confirm(`Delete layer '${name}' and all its tiles? This cannot be undone.`)) return;
+      try { await api(`/api/relief/sets/${encodeURIComponent(name)}`, { method: "DELETE" }); banner(`Deleted '${name}'.`, "ok"); }
+      catch (err) { banner(String(err.message || err)); }
+      refresh();
+    }
+    async function copy(text, btn) {
+      try {
+        if (navigator.clipboard && window.isSecureContext) await navigator.clipboard.writeText(text);
+        else {   // plain http on the LAN: no Clipboard API
+          const t = el("textarea", { style: "position:fixed;opacity:0" }); t.value = text;
+          document.body.append(t); t.select(); document.execCommand("copy"); t.remove();
+        }
+        btn.textContent = "Copied ✓"; btn.classList.add("copied");
+        setTimeout(() => { btn.textContent = "Copy"; btn.classList.remove("copied"); }, 1600);
+      } catch { banner("Could not copy — select the text and copy it by hand."); }
+    }
+    function linkRow(label, url) {
+      const input = el("input", { type: "text", readonly: "", value: url, onclick: (e) => e.target.select() });
+      const btn = el("button", { class: "btn", text: "Copy" });
+      btn.addEventListener("click", () => copy(url, btn));
+      return el("div", { class: "link" }, el("span", { text: label }), input, btn);
+    }
+    const openLogs = new Set();
+    function setView(s, log) {
+      const p = s.progress || {};
+      const pct = s.status === "done" ? 100 : Number(p.percent) || 0;
+      const status = s.status;
+      const actions = el("div", { class: "actions" });
+      if (status === "building") {
+        const b = el("button", { class: "btn stop", text: "■ Stop" }); b.addEventListener("click", () => stop(s.name, b)); actions.append(b);
+      } else if (status === "stopped" || status === "error" || status === "queued") {
+        actions.append(el("button", { class: "btn go", text: "▶ Resume", onclick: () => resume(s.name) }));
+      }
+      if (status !== "building") actions.append(el("button", { class: "btn del", text: "Delete", onclick: () => del(s.name) }));
+      const label = { building: "building", done: "ready", stopped: "stopped", error: "error", queued: "waiting" }[status] || status;
+      const head = el("div", { class: "head" },
+        el("span", { class: "name", text: s.name }),
+        el("span", { class: `pill p-${status}`, text: label }),
+        el("span", { class: "dim", text: `from ${s.area} · z${s.minzoom}–z${s.maxzoom}` }), actions);
+      const bar = el("div", { class: `bar ${status}` }, el("i", { style: `width:${pct}%` }),
+        el("span", { text: `${pct.toFixed(pct >= 10 || pct === 0 ? 1 : 2)} %` }));
+      const elapsed = s.job && s.job.elapsed;
+      const stats = el("div", { class: "stats" });
+      const stat = (k, v) => stats.append(el("span", {}, `${k} `, el("b", { text: v })));
+      if (status === "done") {
+        stat("tiles", fmtNum(s.tiles)); stat("size", fmtBytes(s.bytes));
+        if (s.finished) stat("finished", new Date(s.finished).toLocaleString());
+      } else {
+        if (p.stage) stat("stage", p.stage);
+        if (p.total) stat("tiles", `${fmtNum(p.done)} / ${fmtNum(p.total)}`);
+        if (p.bytes) stat("written", fmtBytes(p.bytes));
+        if (status === "building") {
+          if (elapsed) stat("elapsed", fmtDur(elapsed));
+          if (p.rate) stat("speed", `${fmtNum(Math.round(p.rate))} tiles/s`);
+          stat("remaining", p.eta != null ? fmtDur(p.eta) : "estimating…");
+        }
+      }
+      const box = el("div", { class: "set" }, head, bar, stats);
+      if (s.error) box.append(el("div", { class: "err", text: s.error }));
+      if (s.links) box.append(el("div", { class: "links" },
+        linkRow("XYZ tiles", s.links.xyz), linkRow("TileJSON", s.links.tilejson), linkRow("ArcGIS MapServer", s.links.mapserver)));
+      if (log && log.length) {
+        const d = el("details", {}, el("summary", { text: "log" }), el("pre", { class: "log", text: log.join("\n") }));
+        if (openLogs.has(s.name)) d.open = true;
+        d.addEventListener("toggle", () => d.open ? openLogs.add(s.name) : openLogs.delete(s.name));
+        box.append(d);
+      }
+      return box;
+    }
+    async function refresh() {
+      clearTimeout(timer);
+      let busy = false;
+      try {
+        const data = await api("/api/relief/sets");
+        busy = !!data.running;
+        const views = [];
+        for (const s of data.sets) {
+          let log = null;
+          if (s.status === "building" || openLogs.has(s.name)) {
+            try { log = (await api(`/api/relief/sets/${encodeURIComponent(s.name)}?tail=40`)).log; } catch { /* ignore */ }
+          }
+          views.push(setView(s, log));
+        }
+        $("sets").replaceChildren(...(views.length ? views : [el("div", { class: "empty", text: "No elevation colour layer yet." })]));
+      } catch (err) {
+        $("sets").replaceChildren(el("div", { class: "err", text: `could not load the layers: ${err.message || err}` }));
+      }
+      timer = setTimeout(refresh, busy ? 3000 : 10000);
+    }
+
+    $("area").addEventListener("change", onArea);
+    $("maxzoom").addEventListener("change", estimate);
+    $("name").addEventListener("input", () => { nameTouched = true; });
+    $("build").addEventListener("click", build);
+    loadInfo().catch((err) => banner(`could not load the areas: ${err.message || err}`));
+    refresh();
+  </script>
+</body>
+</html>

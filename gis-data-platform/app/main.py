@@ -26,7 +26,7 @@ from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, JSONResponse, Response
 from pydantic import BaseModel, Field
 
-from . import build_api, fetch_api, imagery_api, library_api, settings_api, vector_api, vector_build, vector_serve
+from . import build_api, fetch_api, imagery_api, library_api, relief_api, settings_api, vector_api, vector_build, vector_serve
 from .catalog import catalog_items, delete_item, find_item, ingest_file, item_path, load_catalog
 from .config import ROLE, TILE_ROOT
 from .terrain import TerrainSource
@@ -533,12 +533,15 @@ def create_app(role: str = ROLE) -> FastAPI:
         application.include_router(library_api.page_router)
         application.include_router(settings_api.router)
         application.include_router(settings_api.page_router)
+        application.include_router(relief_api.router)
+        application.include_router(relief_api.page_router)
         application.include_router(common)
         application.include_router(data)
         service = "gis-data-platform"
         links = {"home": "/", "fetch": "/fetch/", "library": "/library/", "areas": "/api/areas",
                  "jobs": "/api/jobs", "engine": "/api/engine/status", "libraryApi": "/api/library",
-                 "settings": "/settings/", "settingsApi": "/api/settings"}
+                 "settings": "/settings/", "settingsApi": "/api/settings",
+                 "relief": "/relief/", "reliefApi": "/api/relief/sets"}
     elif role == "engine":
         application = FastAPI(title="GIS engine (build + serve)", version=VERSION, lifespan=_engine_lifespan)
         application.include_router(serve)

@@ -54,7 +54,8 @@ STUB_TERRAINHUB = textwrap.dedent(
 # Modules that capture DATA_ROOT / ENGINE_ROOT at import time.
 PLATFORM_MODULES = ["app.config", "app.cleanup", "app.catalog", "app.handoff", "app.imagery", "app.jobs", "app.autobuild",
                     "app.tilestats", "app.conversion", "app.fetch_api", "app.build_api", "app.imagery_api",
-                    "app.library_api", "app.vectors", "app.vector_build", "app.vector_api", "app.vector_serve"]
+                    "app.library_api", "app.vectors", "app.vector_build", "app.vector_api", "app.vector_serve",
+                    "app.relief", "app.relief_api"]
 
 
 @pytest.fixture()

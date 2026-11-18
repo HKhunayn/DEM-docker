@@ -918,9 +918,139 @@ def imagery_set_busy(name: str) -> bool:
     """True while an imagery job is writing the set `name`."""
     with _LOCK:
         return any(
-            job.get("kind") == "imagery" and job.get("name") == name and job.get("state") in ACTIVE_STATES
+            job.get("kind") in ("imagery", "relief") and job.get("name") == name
+            and job.get("state") in ACTIVE_STATES
             for job in _JOBS.values()
         )
+
+
+# ---- relief jobs (data-platform: bake the 0-1500 m colour layer from local DEMs) --------
+# A subprocess (python -m app.relief build <name>) with its own process pool.
+# It does not take the download slot (_CURRENT_ID): a country-scale bake can run
+# for hours and DEM / imagery downloads stay possible meanwhile. One relief job
+# at a time. Stop = terminate the process group; Resume = start the same set again.
+
+RELIEF_STEPS = ("bake",)
+RELIEF_STOPPED_RC = 3
+PROGRESS_LINE = "PROGRESS "
+
+
+def relief_job_running() -> dict[str, Any] | None:
+    with _LOCK:
+        for jid in reversed(_ORDER):
+            job = _JOBS[jid]
+            if job.get("kind") == "relief" and job.get("state") in ACTIVE_STATES:
+                return _snapshot(job, include_log=False)
+    return None
+
+
+def relief_job_for(name: str) -> dict[str, Any] | None:
+    """Latest job (any state, no log) of the relief set `name`."""
+    with _LOCK:
+        for jid in reversed(_ORDER):
+            job = _JOBS[jid]
+            if job.get("kind") == "relief" and job.get("name") == name:
+                return _snapshot(job, include_log=False)
+    return None
+
+
+def start_relief_job(name: str, workers: int) -> dict[str, Any]:
+    """Start (or resume) the relief set whose relief.json the caller wrote."""
+    from . import relief
+
+    state = relief.read_state(name)
+    if not state:
+        raise ValueError(f"relief set '{name}' has no parameters")
+    with _LOCK:
+        for job in _JOBS.values():
+            if job.get("kind") == "relief" and job.get("state") in ACTIVE_STATES:
+                raise JobRunningError(f"a relief bake is already running ({job.get('name')}); "
+                                      "stop it first or wait for it to finish")
+        job = _new_job("relief", name, relief.PROVIDER, state["bbox"], int(state["minzoom"]),
+                       int(state["maxzoom"]), None, RELIEF_STEPS)
+        job["mode"] = "relief"
+        job["area"] = state.get("area")
+        job["workers"] = workers
+        job["progress"] = state.get("progress")
+        _register(job)
+        snap = _snapshot(job)
+        thread = threading.Thread(target=_run_relief_job, args=(job["id"],), daemon=True,
+                                  name=f"relief-{job['id'][:8]}")
+        job["_thread"] = thread
+    _persist(job)
+    thread.start()
+    return snap
+
+
+def _run_relief_job(job_id: str) -> None:
+    from .config import ROOT
+
+    job = _JOBS[job_id]
+    entry = job["steps"][0]
+    outcome, error, result = "error", None, None
+    last_persist = 0.0
+    try:
+        _open_log(job)
+        with _LOCK:
+            entry["state"] = "running"
+        cmd = [os.environ.get("RELIEF_PYTHON") or __import__("sys").executable, "-u", "-m", "app.relief",
+               "build", job["name"], "--workers", str(job.get("workers") or 2)]
+        env = {**os.environ, **settings.job_env(), "PYTHONUNBUFFERED": "1"}
+        proc = subprocess.Popen(cmd, cwd=str(ROOT), stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                                text=True, encoding="utf-8", errors="replace", bufsize=1, env=env,
+                                **_popen_group_kwargs())
+        with _LOCK:
+            job["_proc"] = proc
+        assert proc.stdout is not None
+        for raw in proc.stdout:
+            line = raw.rstrip("\n")
+            if line.startswith(PROGRESS_LINE):
+                try:
+                    _set_progress(job, json.loads(line[len(PROGRESS_LINE):]))
+                except ValueError:
+                    pass
+                if time.time() - last_persist > 30:   # keep % across a platform restart
+                    last_persist = time.time()
+                    _persist(job)
+                continue
+            _append_log(job, line)
+        rc = proc.wait()
+        entry["returncode"] = rc
+        if rc == 0:
+            outcome = "done"
+            entry["state"] = "done"
+            with _LOCK:
+                prog = dict(job.get("progress") or {})
+            result = {"tiles": prog.get("written"), "bytes": prog.get("bytes")}
+        elif rc == RELIEF_STOPPED_RC or job["_abort"]:
+            entry["state"] = "cancelled"
+        else:
+            entry["state"] = "error"
+            last_fatal = next((ln for ln in reversed(job["log"]) if ln.startswith("FATAL ")), None)
+            error = (last_fatal[6:] if last_fatal else f"relief build exited with code {rc}")
+    except BaseException as exc:  # noqa: BLE001
+        entry.update(state="error", returncode=1)
+        error = f"relief bake failed ({exc})"
+        _append_log(job, f"FATAL {exc}")
+    finally:
+        abort = job["_abort"]
+        if abort == "cancelled" or (outcome != "done" and entry.get("returncode") == RELIEF_STOPPED_RC):
+            outcome, error, result = "cancelled", "stopped - Resume continues where it stopped", None
+            entry["state"] = "cancelled"
+        elif abort == "interrupted":
+            outcome, error, result = "interrupted", INTERRUPTED_MSG, None
+        with _LOCK:
+            job.update(state=outcome, error=error, result=result, finished=_now(), _finished_t=time.time())
+            job["_proc"] = None
+        job["_stop"].set()
+        _close_log(job)
+        _persist(job)
+        if outcome in ("cancelled", "interrupted"):
+            try:
+                from . import relief
+                relief.update_state(job["name"], status="stopped", updated=_now())
+            except OSError:
+                pass
 
 
 # ---- vector jobs (data-platform, in-process: borders / basemap / import) --------

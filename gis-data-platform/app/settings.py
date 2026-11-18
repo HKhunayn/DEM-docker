@@ -104,6 +104,12 @@ _SPECS: list[dict[str, Any]] = [
          label="Sentinel-2 blocks in parallel",
          help="Blocks of 8x8 tiles built at once from raw scenes. Each needs ~350 MB; the data-platform "
               "container has a 2 GB limit by default."),
+    dict(key="reliefWorkers", env="GIS_RELIEF_WORKERS", type="int", default=2, min=1, max=64, step=1,
+         unit="processes", applies="next-job", group="downloads",
+         label="Elevation colour layer: bake processes",
+         help="Processes baking the 0-1500 m colour layer (/relief/). Each holds one 8x8-tile block "
+              "(~250 MB). Raise it on a big machine together with the data-platform memory limit "
+              "(GIS_DATA_MEM_LIMIT, 2 GB by default)."),
     dict(key="s2MaxCloud", env="GIS_S2_MAX_CLOUD", type="float", default=20.0, min=0, max=100, step=1,
          unit="%", applies="next-job", group="downloads",
          label="Sentinel-2 default max cloud",
